@@ -71,6 +71,10 @@ Lekmap is the companion map pack and must be installed separately.
 
 ---
 
+## Step 5 — Boot DirectX 10/11
+
+---
+
 ## Troubleshooting
 
 | Problem | Fix |
