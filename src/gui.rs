@@ -1,3 +1,4 @@
+use crate::custom::{self, CustomModpackRequest, CustomTarget};
 use crate::installer::{default_data_dir, install, load_state, uninstall, InstallRequest, InstallState};
 use crate::manifest::Manifest;
 use crate::steam::{detect_civ5_path, validate_civ5_path};
@@ -26,6 +27,12 @@ pub struct InstallerApp {
 
     local_lekmod_zip: String,
     local_lekmap_zip: String,
+
+    custom_enabled: bool,
+    custom_online: bool,
+    custom_local: String,
+    custom_url: String,
+    custom_target: CustomTarget,
 
     busy: bool,
     status: String,
@@ -73,6 +80,11 @@ impl InstallerApp {
             ui_mode: UiMode::Auto,
             local_lekmod_zip: String::new(),
             local_lekmap_zip: String::new(),
+            custom_enabled: false,
+            custom_online: false,
+            custom_local: String::new(),
+            custom_url: String::new(),
+            custom_target: CustomTarget::Dlc,
             busy: false,
             status: "Ready.".into(),
             status_is_err: false,
@@ -120,6 +132,25 @@ impl InstallerApp {
             );
         }
 
+        let custom_modpack = if self.custom_enabled {
+            let source = if self.custom_online {
+                self.custom_url.trim().to_string()
+            } else {
+                self.custom_local.trim().to_string()
+            };
+            if let Err(e) = custom::classify_source(&source) {
+                self.status = e;
+                self.status_is_err = true;
+                return;
+            }
+            Some(CustomModpackRequest {
+                source,
+                target: self.custom_target,
+            })
+        } else {
+            None
+        };
+
         let req = InstallRequest {
             civ5_path: civ5,
             lekmod_id,
@@ -130,6 +161,7 @@ impl InstallerApp {
             local_lekmod_zip,
             local_lekmap_zips,
             data_dir: self.data_dir.clone(),
+            custom_modpack: custom_modpack.clone(),
         };
 
         let manifest = self.manifest.clone();
@@ -139,6 +171,10 @@ impl InstallerApp {
         self.status = "Installing...".into();
         self.status_is_err = false;
         self.logs.clear();
+        if let Some(ref c) = custom_modpack {
+            self.logs
+                .push(format!("WARNING: custom modpack from {}. {}", c.source, custom::TRUST_WARNING));
+        }
 
         std::thread::spawn(move || {
             let mut log_fn = |line: &str| {
@@ -207,6 +243,7 @@ impl eframe::App for InstallerApp {
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
+          egui::ScrollArea::vertical().id_salt("main_scroll").show(ui, |ui| {
             ui.heading("LEKMOD & Lekmap Installer for Civilization V");
             ui.label(
                 egui::RichText::new(format!(
@@ -394,6 +431,100 @@ impl eframe::App for InstallerApp {
                 });
             });
 
+            ui.add_space(6.0);
+
+            // 5. Optional custom modpack
+            ui.add_enabled_ui(!self.busy, |ui| {
+                ui.checkbox(
+                    &mut self.custom_enabled,
+                    egui::RichText::new("Custom modpack (optional)").strong(),
+                );
+                if self.custom_enabled {
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgb(120, 70, 0))
+                        .inner_margin(egui::Margin::same(8.0))
+                        .rounding(egui::Rounding::same(4.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("WARNING: {}", custom::TRUST_WARNING))
+                                    .strong()
+                                    .size(16.0)
+                                    .color(egui::Color32::from_rgb(255, 230, 120)),
+                            );
+                            ui.label(
+                                egui::RichText::new(
+                                    "Custom modpacks are not checked or verified by this installer.",
+                                )
+                                .color(egui::Color32::WHITE),
+                            );
+                        });
+
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.custom_online, false, "Local folder or ZIP");
+                        ui.radio_value(&mut self.custom_online, true, "Online URL");
+                    });
+                    if !self.custom_online {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.custom_local)
+                                    .hint_text("Folder or .zip path")
+                                    .desired_width(ui.available_width() - 230.0),
+                            );
+                            if ui.button("Browse Folder...").clicked() {
+                                if let Some(f) = rfd::FileDialog::new()
+                                    .set_title("Select custom modpack folder")
+                                    .pick_folder()
+                                {
+                                    self.custom_local = f.to_string_lossy().to_string();
+                                }
+                            }
+                            if ui.button("Browse ZIP...").clicked() {
+                                if let Some(f) = rfd::FileDialog::new()
+                                    .set_title("Select custom modpack ZIP")
+                                    .add_filter("ZIP", &["zip"])
+                                    .pick_file()
+                                {
+                                    self.custom_local = f.to_string_lossy().to_string();
+                                }
+                            }
+                        });
+                    } else {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.custom_url)
+                                .hint_text("https://example.com/my-modpack.zip")
+                                .desired_width(f32::INFINITY),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Install into:");
+                        ui.radio_value(
+                            &mut self.custom_target,
+                            CustomTarget::Dlc,
+                            CustomTarget::Dlc.label(),
+                        );
+                        ui.radio_value(
+                            &mut self.custom_target,
+                            CustomTarget::Maps,
+                            CustomTarget::Maps.label(),
+                        );
+                    });
+                    let src = if self.custom_online {
+                        self.custom_url.trim()
+                    } else {
+                        self.custom_local.trim()
+                    };
+                    if !src.is_empty() {
+                        if let Err(e) = custom::classify_source(src) {
+                            ui.label(
+                                egui::RichText::new(e)
+                                    .small()
+                                    .color(egui::Color32::from_rgb(220, 100, 90)),
+                            );
+                        }
+                    }
+                }
+            });
+
             ui.separator();
 
             // Action Buttons
@@ -412,7 +543,8 @@ impl eframe::App for InstallerApp {
 
                 let has_state = self.state.active_lekmod.is_some()
                     || !self.state.installed_lekmaps.is_empty()
-                    || !self.state.backups.is_empty();
+                    || !self.state.backups.is_empty()
+                || !self.state.custom_modpacks.is_empty();
                 if ui
                     .add_enabled(
                         !self.busy && has_state,
@@ -447,6 +579,7 @@ impl eframe::App for InstallerApp {
                         ui.label(egui::RichText::new(line).monospace().small());
                     }
                 });
+          });
         });
     }
 }
@@ -455,7 +588,7 @@ pub fn run_gui(manifest: Manifest, manifest_source: String, data_dir: Option<Pat
     let data = data_dir.unwrap_or_else(default_data_dir);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([640.0, 560.0])
+            .with_inner_size([680.0, 720.0])
             .with_min_inner_size([540.0, 480.0]),
         ..Default::default()
     };

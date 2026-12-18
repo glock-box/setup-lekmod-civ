@@ -147,6 +147,38 @@ Run `lekmod-setup.exe --help` for all flags (including `--local-lekmod`, `--loca
 
 ---
 
+### Custom modpack (optional)
+
+You can also install your own modpack from a **local folder**, a **local ZIP**, or an **online URL** to a ZIP. This is **off by default**.
+
+> **Make sure you trust this source.** Custom modpacks are not checked or verified by this installer.
+
+**In the GUI:** tick **Custom modpack (optional)**. The warning **Make sure you trust this source.** is shown in a banner. Then choose:
+- **Local folder or ZIP** – type a path, or use **Browse Folder...** / **Browse ZIP...**.
+- **Online URL** – type a direct link to a `.zip`.
+
+Pick where it goes: `Assets\DLC` (default) or `Assets\Maps`.
+
+**From the command line:**
+
+```bat
+lekmod-setup.exe --install --custom-modpack "C:\Downloads\MyPack"
+lekmod-setup.exe --install --custom-modpack "C:\Downloads\MyPack.zip" --custom-modpack-target maps
+lekmod-setup.exe --install --custom-modpack "https://example.com/MyPack.zip"
+lekmod-setup.exe --install --lekmod v35.4 --lekmap v6.3 --custom-modpack "C:\Downloads\MyPack"
+```
+
+| Flag | Meaning |
+|---|---|
+| `--custom-modpack <path-or-url>` | Local folder, local ZIP, or `http(s)` URL to a ZIP |
+| `--custom-modpack-target <dlc\|maps>` | `dlc` = `Assets\DLC` (default), `maps` = `Assets\Maps` |
+
+- With `--custom-modpack` and no `--lekmod`/`--lekmap`, only the custom modpack is installed. Add `--lekmod` / `--lekmap` to install those too.
+- The installed folder name is the source folder name; for a ZIP, the single top-level folder inside it, or else the ZIP file name. Invalid characters are replaced with `_`. A custom folder in `Assets\DLC` may not start with `LEKMOD`.
+- If a folder with the same name already exists, it is backed up to `%LOCALAPPDATA%\LEKMOD-Setup\backups\<timestamp>\` first.
+- One custom modpack is managed at a time: installing another custom modpack removes the previous one and restores anything it had backed up. **Uninstall & Restore Backups** removes the custom modpack and restores backups. Runs without a custom modpack leave an installed custom modpack alone.
+
+
 ### Adding a LEKMOD version or map pack
 
 Versions live in `versions.json` at the repository root. It is embedded into `lekmod-setup.exe` at build time, and can also be overridden at runtime by placing a `versions.json` file next to `lekmod-setup.exe` (or passing `--manifest <path>`).
@@ -199,4 +231,4 @@ Output: `dist/lekmod-setup.exe`.
 
 #### GitHub Actions
 
-`.github/workflows/release.yml` runs on `windows-latest`: it runs `cargo test`, builds `lekmod-setup.exe` with `cargo build --release`, uploads it as an artifact on every push/PR, and attaches it to a GitHub Release on `v*` tags.
+`.github/workflows/release.yml` runs on `windows-latest`: it runs `cargo test`, builds `lekmod-setup.exe` with `cargo build --release`, uploads it as an artifact on every push/PR, runs the real-Windows integration test (`tests/windows-integration.ps1`), and attaches it to a GitHub Release on `v*` tags.

@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod custom;
 mod gui;
 mod installer;
 mod manifest;
@@ -50,7 +51,16 @@ INSTALL OPTIONS:
   --local-lekmod <ZIP>              Use a local LEKMOD zip instead of downloading
   --local-lekmap <SPEC>             Local Lekmap zip path (or id=path;id2=path2)
   --manifest <PATH>                 Override versions.json path
-  --data-dir <PATH>                 Override state/backup/cache directory",
+  --data-dir <PATH>                 Override state/backup/cache directory
+
+CUSTOM MODPACK (optional, off by default):
+  --custom-modpack <PATH|URL>       Also install a modpack from a local folder, a local ZIP,
+                                    or an online http(s) URL to a ZIP
+  --custom-modpack-target <dlc|maps>  Where to install it: dlc = Assets\\DLC (default),
+                                    maps = Assets\\Maps
+
+  WARNING: custom modpacks are not verified by this installer.
+           Make sure you trust this source.",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -110,6 +120,8 @@ fn main() -> ExitCode {
     let mut local_lekmap_spec = String::new();
     let mut manifest_path: Option<PathBuf> = None;
     let mut data_dir: Option<PathBuf> = None;
+    let mut custom_modpack: Option<String> = None;
+    let mut custom_target: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -173,6 +185,10 @@ fn main() -> ExitCode {
             "--data-dir" => {
                 next_val(&mut i, "--data-dir").map(|v| data_dir = Some(PathBuf::from(v)))
             }
+            "--custom-modpack" => next_val(&mut i, "--custom-modpack").map(|v| custom_modpack = Some(v)),
+            "--custom-modpack-target" => {
+                next_val(&mut i, "--custom-modpack-target").map(|v| custom_target = Some(v))
+            }
             other => Err(format!("Unknown argument: {other} (try --help)")),
         };
 
@@ -181,6 +197,30 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         i += 1;
+    }
+
+    if custom_target.is_some() && custom_modpack.is_none() {
+        eprintln!("Error: --custom-modpack-target requires --custom-modpack.");
+        return ExitCode::FAILURE;
+    }
+    let custom_req = match custom_modpack {
+        Some(src) => {
+            let target = match custom_target.as_deref() {
+                Some(t) => match crate::custom::CustomTarget::parse(t) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => crate::custom::CustomTarget::Dlc,
+            };
+            Some(crate::custom::CustomModpackRequest { source: src, target })
+        }
+        None => None,
+    };
+    if custom_req.is_some() && action.is_empty() {
+        action = "install";
     }
 
     let (manifest, source) = match Manifest::load(manifest_path.as_deref()) {
@@ -231,9 +271,11 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let custom_only = custom_req.is_some();
             let lekmod_id = match lekmod_arg.as_deref() {
                 Some(v) if v.eq_ignore_ascii_case("none") => None,
                 Some(v) => Some(v.to_string()),
+                None if custom_only => None,
                 None => manifest.default_lekmod_id().map(|s| s.to_string()),
             };
             let (lekmap_ids, remove_lekmap) = match lekmap_arg.as_deref() {
@@ -245,6 +287,7 @@ fn main() -> ExitCode {
                         .collect(),
                     false,
                 ),
+                None if custom_only => (Vec::new(), false),
                 None => (manifest.default_lekmap_ids(), false),
             };
             let local_lekmap_zips = match parse_local_map_spec(&local_lekmap_spec, &lekmap_ids) {
@@ -264,7 +307,12 @@ fn main() -> ExitCode {
                 local_lekmod_zip: local_lekmod,
                 local_lekmap_zips,
                 data_dir: data_dir.unwrap_or_else(default_data_dir),
+                custom_modpack: custom_req.clone(),
             };
+            if let Some(ref c) = custom_req {
+                println!("WARNING: installing custom modpack from {}", c.source);
+                println!("WARNING: {}", crate::custom::TRUST_WARNING);
+            }
             match install(&manifest, &req, &mut |line| println!("{line}")) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {

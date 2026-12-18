@@ -33,6 +33,16 @@ pub struct InstallState {
     pub installed_lekmaps: BTreeMap<String, String>, // id -> folder
     #[serde(default)]
     pub backups: Vec<BackupRecord>,
+    #[serde(default)]
+    pub custom_modpacks: Vec<CustomInstalled>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomInstalled {
+    pub folder: String,
+    pub target: String, // "dlc" or "maps"
+    #[serde(default)]
+    pub source: String,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +56,8 @@ pub struct InstallRequest {
     pub local_lekmod_zip: Option<PathBuf>,
     pub local_lekmap_zips: HashMap<String, PathBuf>,
     pub data_dir: PathBuf,
+    /// Optional custom modpack (off by default).
+    pub custom_modpack: Option<crate::custom::CustomModpackRequest>,
 }
 
 pub fn default_data_dir() -> PathBuf {
@@ -133,7 +145,11 @@ pub fn install(
     };
 
     validate_civ5_path(&req.civ5_path)?;
-    if req.lekmod_id.is_none() && req.lekmap_ids.is_empty() && !req.remove_lekmap {
+    if req.lekmod_id.is_none()
+        && req.lekmap_ids.is_empty()
+        && !req.remove_lekmap
+        && req.custom_modpack.is_none()
+    {
         return Err("Nothing selected: pick a LEKMOD version and/or Lekmap pack.".into());
     }
 
@@ -196,6 +212,19 @@ pub fn install(
             let src = find_content_folder(&extract_dir, "lekmap", &entry.folder)?;
             prepared_maps.push((entry.clone(), src));
         }
+
+        // 2b. Prepare the optional custom modpack (download/extract/validate) before modifying anything
+        let prepared_custom = if let Some(ref c) = req.custom_modpack {
+            log(&format!(
+                "Custom modpack requested: {} -> {}. {}",
+                c.source,
+                c.target.label(),
+                crate::custom::TRUST_WARNING
+            ));
+            Some(crate::custom::prepare(c, &work_dir.join("custom_src"), &mut log)?)
+        } else {
+            None
+        };
 
         // 3. Apply LEKMOD (clean switch: only one active LEKMOD in Assets/DLC)
         if let Some((entry, src)) = prepared_lekmod {
@@ -331,6 +360,11 @@ pub fn install(
             }
         }
 
+        // 5. Custom modpack
+        if let Some(pc) = prepared_custom {
+            apply_custom_modpack(&civ5, &req.data_dir, &run_ts, &mut state, pc, &mut log)?;
+        }
+
         log("Installation completed successfully.");
         Ok(())
     })();
@@ -381,6 +415,15 @@ pub fn uninstall(
         }
     }
 
+    for c in &state.custom_modpacks {
+        let base = if c.target == "maps" { &maps_dir } else { &dlc_dir };
+        let p = base.join(&c.folder);
+        if p.exists() {
+            log(&format!("Removing custom modpack {} ({})", c.folder, base.display()));
+            remove_dir_force(&p)?;
+        }
+    }
+
     // Restore backups in reverse order (most recent first)
     for rec in state.backups.iter().rev() {
         let bk = PathBuf::from(&rec.backup_path);
@@ -407,6 +450,135 @@ pub fn uninstall(
     let _ = fs::remove_file(state_path(data_dir));
     log("Uninstall and restore complete.");
     Ok(())
+}
+
+fn target_kind(t: crate::custom::CustomTarget) -> &'static str {
+    t.as_str()
+}
+
+/// Install a prepared custom modpack. Previously installed custom modpacks are replaced
+/// (removed, and any folder they had backed up is restored). A pre-existing folder with the
+/// same name that this installer did not create is moved to the timestamped backup dir.
+fn apply_custom_modpack(
+    civ5: &Path,
+    data_dir: &Path,
+    run_ts: &str,
+    state: &mut InstallState,
+    pc: crate::custom::PreparedCustom,
+    log: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    let kind = target_kind(pc.target);
+    let base = pc.target.dir(civ5);
+    fs::create_dir_all(&base).map_err(|e| format!("Failed to ensure {}: {e}", base.display()))?;
+    let name = pc.folder_name.clone();
+    // A LEKMOD* folder in Assets\DLC would be treated as a foreign LEKMOD on the next
+    // version switch and moved away, so refuse it.
+    if pc.target == crate::custom::CustomTarget::Dlc && name.to_ascii_uppercase().starts_with("LEKMOD") {
+        return Err(format!(
+            "Custom modpack folder '{name}' starts with 'LEKMOD', which is reserved for LEKMOD versions in Assets\\DLC. Rename it or install it into Assets\\Maps."
+        ));
+    }
+
+    // Don't let a custom modpack overwrite LEKMOD/Lekmap folders managed by this installer.
+    if pc.target == crate::custom::CustomTarget::Dlc {
+        if let Some(ref m) = state.active_lekmod {
+            if m.folder.eq_ignore_ascii_case(&name) {
+                return Err(format!(
+                    "Custom modpack folder '{name}' collides with the installed {}",
+                    m.folder
+                ));
+            }
+        }
+    } else if state
+        .installed_lekmaps
+        .values()
+        .any(|f| f.eq_ignore_ascii_case(&name))
+    {
+        return Err(format!(
+            "Custom modpack folder '{name}' collides with a Lekmap pack installed by this installer"
+        ));
+    }
+
+    // Replace custom modpacks installed earlier.
+    let previous = std::mem::take(&mut state.custom_modpacks);
+    for prev in previous {
+        let pbase = if prev.target == "maps" {
+            civ5.join("Assets").join("Maps")
+        } else {
+            civ5.join("Assets").join("DLC")
+        };
+        let p = pbase.join(&prev.folder);
+        if p.exists() {
+            log(&format!("Removing previous custom modpack {}", prev.folder));
+            remove_dir_force(&p)?;
+        }
+        if let Some(pos) = state
+            .backups
+            .iter()
+            .rposition(|b| b.kind == prev.target && b.folder_name.eq_ignore_ascii_case(&prev.folder))
+        {
+            let rec = state.backups.remove(pos);
+            let bk = PathBuf::from(&rec.backup_path);
+            let dest = pbase.join(&rec.folder_name);
+            if bk.is_dir() && !dest.exists() {
+                move_dir_with_fallback(&bk, &dest)?;
+                log(&format!("Restored backed-up '{}'", rec.folder_name));
+            }
+        }
+    }
+    save_state(data_dir, state)?;
+
+    let target = base.join(&name);
+    if target.exists() {
+        let backup_dest = unique_backup_path(
+            &data_dir
+                .join("backups")
+                .join(run_ts)
+                .join(kind)
+                .join(&name),
+        );
+        move_dir_with_fallback(&target, &backup_dest)?;
+        log(&format!(
+            "Backed up existing '{}' -> '{}'",
+            target.display(),
+            backup_dest.display()
+        ));
+        state.backups.push(BackupRecord {
+            kind: kind.into(),
+            folder_name: name.clone(),
+            backup_path: backup_dest.to_string_lossy().to_string(),
+            timestamp: run_ts.to_string(),
+        });
+        save_state(data_dir, state)?;
+    }
+
+    log(&format!(
+        "Installing custom modpack '{}' ({}) -> {}",
+        pc.source_label,
+        pc.target.label(),
+        target.display()
+    ));
+    crate::custom::install_content(&pc.content, &target)?;
+    state.custom_modpacks.push(CustomInstalled {
+        folder: name,
+        target: kind.into(),
+        source: pc.source_label,
+    });
+    save_state(data_dir, state)?;
+    Ok(())
+}
+
+fn unique_backup_path(p: &Path) -> PathBuf {
+    if !p.exists() {
+        return p.to_path_buf();
+    }
+    for i in 1..1000 {
+        let c = PathBuf::from(format!("{}-{i}", p.display()));
+        if !c.exists() {
+            return c;
+        }
+    }
+    p.to_path_buf()
 }
 
 fn get_package(
@@ -543,7 +715,7 @@ fn build_http_agent() -> Result<ureq::Agent, String> {
         .build())
 }
 
-fn download_file(url: &str, dest: &Path) -> Result<u64, String> {
+pub(crate) fn download_file(url: &str, dest: &Path) -> Result<u64, String> {
     let agent = build_http_agent()?;
     let resp = agent
         .get(url)
@@ -697,7 +869,7 @@ fn collect_dirs_depth(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+pub(crate) fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir_all(dst)
         .map_err(|e| format!("Failed to create '{}': {e}", dst.display()))?;
     for entry in fs::read_dir(src)
@@ -721,7 +893,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn move_dir_with_fallback(src: &Path, dst: &Path) -> Result<(), String> {
+pub(crate) fn move_dir_with_fallback(src: &Path, dst: &Path) -> Result<(), String> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create '{}': {e}", parent.display()))?;
@@ -734,7 +906,7 @@ fn move_dir_with_fallback(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn remove_dir_force(path: &Path) -> Result<(), String> {
+pub(crate) fn remove_dir_force(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Ok(());
     }
@@ -842,6 +1014,7 @@ mod tests {
                 local_lekmod_zip: Some(mod354_zip),
                 local_lekmap_zips: local_maps,
                 data_dir: data.clone(),
+                custom_modpack: None,
             },
             &mut |m| logs.push(m.to_string()),
         )
@@ -866,6 +1039,7 @@ mod tests {
                 local_lekmod_zip: Some(mod3415_zip),
                 local_lekmap_zips: local_maps2,
                 data_dir: data.clone(),
+                custom_modpack: None,
             },
             &mut |m| logs.push(m.to_string()),
         )
@@ -885,6 +1059,201 @@ mod tests {
         assert!(civ5.join("Assets/Maps/Lekmap v6.3/old_map.txt").is_file());
         assert!(!state_path(&data).exists());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn custom_req(
+        civ5: &Path,
+        data: &Path,
+        lekmod: Option<&str>,
+        local_mod: Option<PathBuf>,
+        custom: Option<(&str, crate::custom::CustomTarget)>,
+    ) -> InstallRequest {
+        InstallRequest {
+            civ5_path: civ5.to_path_buf(),
+            lekmod_id: lekmod.map(|s| s.to_string()),
+            lekmap_ids: vec![],
+            remove_lekmap: false,
+            ui_mode: UiMode::Auto,
+            skip_ui_check: true,
+            local_lekmod_zip: local_mod,
+            local_lekmap_zips: HashMap::new(),
+            data_dir: data.to_path_buf(),
+            custom_modpack: custom.map(|(src, target)| crate::custom::CustomModpackRequest {
+                source: src.to_string(),
+                target,
+            }),
+        }
+    }
+
+    #[test]
+    fn custom_modpack_folder_zip_backup_switch_and_uninstall() {
+        use crate::custom::CustomTarget;
+        let root = std::env::temp_dir().join(format!("lekmod_custom_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let civ5 = root.join("Civ5");
+        let data = root.join("Data");
+        let dlc = civ5.join("Assets/DLC");
+        let maps = civ5.join("Assets/Maps");
+        fs::create_dir_all(dlc.join("MyPack")).unwrap();
+        fs::create_dir_all(&maps).unwrap();
+        fs::write(civ5.join("CivilizationV.exe"), b"MZ").unwrap();
+        fs::write(dlc.join("MyPack/original.txt"), "original").unwrap();
+
+        // Local folder source
+        let folder_src = root.join("src/MyPack");
+        fs::create_dir_all(&folder_src).unwrap();
+        fs::write(folder_src.join("custom.txt"), "custom-folder").unwrap();
+
+        // Local zip with a single top-level folder "ZipPack"
+        let zip_src = root.join("zippack.zip");
+        make_zip(&zip_src, &[("ZipPack/z.txt", "zip-content"), ("__MACOSX/._z", "junk")]);
+        // Local zip with loose files -> folder named after the zip
+        let loose_zip = root.join("Loose Map.zip");
+        make_zip(&loose_zip, &[("a.lua", "-- a"), ("sub/b.lua", "-- b")]);
+
+        let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST_JSON).unwrap();
+        let mut logs = Vec::new();
+        let mut log = |m: &str| logs.push(m.to_string());
+
+        // 1. Custom folder only (no LEKMOD) into DLC, overwriting pre-existing MyPack
+        install(
+            &manifest,
+            &custom_req(&civ5, &data, None, None, Some((folder_src.to_str().unwrap(), CustomTarget::Dlc))),
+            &mut log,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(dlc.join("MyPack/custom.txt")).unwrap(), "custom-folder");
+        assert!(!dlc.join("MyPack/original.txt").exists());
+        let st = load_state(&data);
+        assert_eq!(st.custom_modpacks.len(), 1);
+        assert_eq!(st.custom_modpacks[0].folder, "MyPack");
+        assert_eq!(st.custom_modpacks[0].target, "dlc");
+        assert!(st.active_lekmod.is_none());
+        let bk = PathBuf::from(&st.backups[0].backup_path);
+        assert!(bk.join("original.txt").is_file());
+        assert!(bk.to_string_lossy().contains("backups"));
+
+        // 2. Switch custom modpack to a ZIP -> previous custom removed, its backup restored
+        install(
+            &manifest,
+            &custom_req(&civ5, &data, None, None, Some((zip_src.to_str().unwrap(), CustomTarget::Dlc))),
+            &mut log,
+        )
+        .unwrap();
+        assert!(dlc.join("ZipPack/z.txt").is_file());
+        assert!(!dlc.join("ZipPack/__MACOSX").exists());
+        assert_eq!(fs::read_to_string(dlc.join("MyPack/original.txt")).unwrap(), "original");
+        let st = load_state(&data);
+        assert_eq!(st.custom_modpacks.len(), 1);
+        assert_eq!(st.custom_modpacks[0].folder, "ZipPack");
+
+        // 3. Loose-file ZIP into Maps, named after the zip
+        install(
+            &manifest,
+            &custom_req(&civ5, &data, None, None, Some((loose_zip.to_str().unwrap(), CustomTarget::Maps))),
+            &mut log,
+        )
+        .unwrap();
+        assert!(maps.join("Loose Map/a.lua").is_file());
+        assert!(maps.join("Loose Map/sub/b.lua").is_file());
+        assert!(!dlc.join("ZipPack").exists());
+
+        // 4. LEKMOD install without custom leaves the custom modpack alone
+        let mod_zip = root.join("mod.zip");
+        make_zip(&mod_zip, &[("LEKMOD_v35.4/MPModsPack.Civ5Pkg", "pkg")]);
+        install(
+            &manifest,
+            &custom_req(&civ5, &data, Some("v35.4"), Some(mod_zip), None),
+            &mut log,
+        )
+        .unwrap();
+        assert!(dlc.join("LEKMOD_v35.4").is_dir());
+        assert!(maps.join("Loose Map/a.lua").is_file());
+
+        // 5. Reserved name refused
+        let bad = root.join("src/LEKMOD_fake");
+        fs::create_dir_all(&bad).unwrap();
+        fs::write(bad.join("x.txt"), "x").unwrap();
+        assert!(install(
+            &manifest,
+            &custom_req(&civ5, &data, None, None, Some((bad.to_str().unwrap(), CustomTarget::Dlc))),
+            &mut log,
+        )
+        .is_err());
+
+        // 6. Zip-slip rejected, nothing written outside
+        let evil = root.join("evil.zip");
+        make_zip(&evil, &[("../escaped.txt", "evil"), ("ok.txt", "ok")]);
+        assert!(install(
+            &manifest,
+            &custom_req(&civ5, &data, None, None, Some((evil.to_str().unwrap(), CustomTarget::Dlc))),
+            &mut log,
+        )
+        .is_err());
+        assert!(!data.join("work/escaped.txt").exists());
+        assert!(!data.join("escaped.txt").exists());
+
+        // 7. Uninstall removes custom modpack and LEKMOD
+        uninstall(Some(&civ5), &data, &mut log).unwrap();
+        assert!(!maps.join("Loose Map").exists());
+        assert!(!dlc.join("LEKMOD_v35.4").exists());
+        assert_eq!(fs::read_to_string(dlc.join("MyPack/original.txt")).unwrap(), "original");
+        assert!(!state_path(&data).exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn custom_modpack_from_http_url() {
+        use crate::custom::CustomTarget;
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let root = std::env::temp_dir().join(format!("lekmod_custom_url_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let civ5 = root.join("Civ5");
+        let data = root.join("Data");
+        fs::create_dir_all(civ5.join("Assets/DLC")).unwrap();
+        fs::write(civ5.join("CivilizationV.exe"), b"MZ").unwrap();
+        let zip_path = root.join("UrlPack.zip");
+        make_zip(&zip_path, &[("UrlPack/u.txt", "from-url"), ("Other/o.txt", "other")]);
+        let bytes = fs::read(&zip_path).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&bytes);
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/downloads/Url%20Pack.zip");
+        let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST_JSON).unwrap();
+        let mut logs = Vec::new();
+        install(
+            &manifest,
+            &custom_req(&civ5, &data, None, None, Some((&url, CustomTarget::Dlc))),
+            &mut |m| logs.push(m.to_string()),
+        )
+        .unwrap();
+        server.join().unwrap();
+        // Two top-level folders -> installed under the (decoded) zip name from the URL
+        assert!(civ5.join("Assets/DLC/Url Pack/UrlPack/u.txt").is_file());
+        assert!(civ5.join("Assets/DLC/Url Pack/Other/o.txt").is_file());
+        let st = load_state(&data);
+        assert_eq!(st.custom_modpacks[0].source, url);
+        assert!(logs.iter().any(|l| l.contains("Make sure you trust this source.")));
+
+        uninstall(Some(&civ5), &data, &mut |_| {}).unwrap();
+        assert!(!civ5.join("Assets/DLC/Url Pack").exists());
         let _ = fs::remove_dir_all(&root);
     }
 }
