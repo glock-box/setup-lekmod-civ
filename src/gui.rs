@@ -440,10 +440,10 @@ impl eframe::App for InstallerApp {
                     egui::RichText::new("Custom modpack (optional)").strong(),
                 );
                 if self.custom_enabled {
-                    egui::Frame::none()
+                    egui::Frame::NONE
                         .fill(egui::Color32::from_rgb(120, 70, 0))
-                        .inner_margin(egui::Margin::same(8.0))
-                        .rounding(egui::Rounding::same(4.0))
+                        .inner_margin(egui::Margin::same(8))
+                        .corner_radius(egui::CornerRadius::same(4))
                         .show(ui, |ui| {
                             ui.label(
                                 egui::RichText::new(format!("WARNING: {}", custom::TRUST_WARNING))
@@ -584,22 +584,68 @@ impl eframe::App for InstallerApp {
     }
 }
 
+/// Pick a wgpu adapter: hardware first (discrete, integrated, virtual, other), then a
+/// software/CPU adapter (Microsoft WARP on Windows). Only adapters that can present to
+/// the window surface are considered.
+fn select_adapter(
+    adapters: &[eframe::wgpu::Adapter],
+    surface: Option<&eframe::wgpu::Surface<'_>>,
+) -> Result<eframe::wgpu::Adapter, String> {
+    use eframe::wgpu::DeviceType;
+    let supported = |a: &&eframe::wgpu::Adapter| match surface {
+        Some(s) => a.is_surface_supported(s),
+        None => true,
+    };
+    let rank = |a: &eframe::wgpu::Adapter| match a.get_info().device_type {
+        DeviceType::DiscreteGpu => 0,
+        DeviceType::IntegratedGpu => 1,
+        DeviceType::VirtualGpu => 2,
+        DeviceType::Other => 3,
+        DeviceType::Cpu => 4,
+    };
+    let chosen = adapters
+        .iter()
+        .filter(supported)
+        .min_by_key(|a| rank(a))
+        .cloned();
+    match chosen {
+        Some(a) => Ok(a),
+        None => {
+            let seen: Vec<String> = adapters
+                .iter()
+                .map(|a| {
+                    let i = a.get_info();
+                    format!("{} ({:?}, {:?})", i.name, i.backend, i.device_type)
+                })
+                .collect();
+            Err(format!(
+                "no wgpu adapter can present to the window; adapters seen: [{}]",
+                seen.join(", ")
+            ))
+        }
+    }
+}
+
 pub fn run_gui(manifest: Manifest, manifest_source: String, data_dir: Option<PathBuf>) -> Result<(), String> {
     let data = data_dir.unwrap_or_else(default_data_dir);
-    // wgpu renderer: on Windows it uses Direct3D 12, which works on machines and VMs
-    // without an OpenGL 2.0+ driver. With HighPerformance/LowPower preference wgpu picks
-    // a CPU adapter (the Microsoft WARP software rasterizer) when no hardware GPU exists.
-    let wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
-        power_preference: eframe::wgpu::PowerPreference::LowPower,
-        ..Default::default()
-    };
+    // wgpu renderer (Direct3D 12 on Windows). Hardware adapters are preferred; if none is
+    // usable with the window surface (e.g. Windows VMs / CI runners whose only adapter is the
+    // Microsoft Basic Render Driver / WARP, reported as DeviceType::Cpu), fall back to the
+    // software adapter via native_adapter_selector.
+    let mut create_new = eframe::egui_wgpu::WgpuSetupCreateNew::default();
+    create_new.instance_descriptor.backends =
+        eframe::wgpu::Backends::PRIMARY | eframe::wgpu::Backends::GL;
+    create_new.power_preference = eframe::wgpu::PowerPreference::LowPower;
+    create_new.native_adapter_selector = Some(std::sync::Arc::new(select_adapter));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([680.0, 720.0])
             .with_min_inner_size([540.0, 480.0]),
         renderer: eframe::Renderer::Wgpu,
-        hardware_acceleration: eframe::HardwareAcceleration::Preferred,
-        wgpu_options,
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(create_new),
+            ..Default::default()
+        },
         ..Default::default()
     };
     eframe::run_native(

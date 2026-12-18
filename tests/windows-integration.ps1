@@ -28,8 +28,16 @@ $src   = Join-Path $root 'src'
 $regKey = 'HKCU:\Software\Valve\Steam'
 
 function Run-Exe([string[]]$Arguments) {
-  $out = & $Exe @Arguments 2>&1 | Out-String
-  $code = $LASTEXITCODE
+  # Windows PowerShell 5.1 turns native stderr into a terminating NativeCommandError
+  # when $ErrorActionPreference is 'Stop'; relax it while invoking the exe.
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    $out = & $Exe @Arguments 2>&1 | Out-String
+    $code = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $prev
+  }
   Write-Host "> lekmod-setup.exe $($Arguments -join ' ')"
   if ($out.Trim()) { Write-Host $out.TrimEnd() }
   Write-Host "  exit=$code"
