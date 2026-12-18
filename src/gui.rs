@@ -586,10 +586,20 @@ impl eframe::App for InstallerApp {
 
 pub fn run_gui(manifest: Manifest, manifest_source: String, data_dir: Option<PathBuf>) -> Result<(), String> {
     let data = data_dir.unwrap_or_else(default_data_dir);
+    // wgpu renderer: on Windows it uses Direct3D 12, which works on machines and VMs
+    // without an OpenGL 2.0+ driver. With HighPerformance/LowPower preference wgpu picks
+    // a CPU adapter (the Microsoft WARP software rasterizer) when no hardware GPU exists.
+    let wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
+        power_preference: eframe::wgpu::PowerPreference::LowPower,
+        ..Default::default()
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([680.0, 720.0])
             .with_min_inner_size([540.0, 480.0]),
+        renderer: eframe::Renderer::Wgpu,
+        hardware_acceleration: eframe::HardwareAcceleration::Preferred,
+        wgpu_options,
         ..Default::default()
     };
     eframe::run_native(

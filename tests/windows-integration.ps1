@@ -187,11 +187,26 @@ try {
   Check 'state.json removed' (-not (Test-Path -LiteralPath $statePath))
 
   # ---- 7. GUI startup
-  $guiProc = Start-Process -FilePath $Exe -PassThru
+  $guiOut = Join-Path $root 'gui-stdout.txt'
+  $guiErr = Join-Path $root 'gui-stderr.txt'
+  $guiProc = Start-Process -FilePath $Exe -PassThru -RedirectStandardOutput $guiOut -RedirectStandardError $guiErr
   Start-Sleep -Seconds 3
   $guiProc.Refresh()
-  Check 'GUI stayed alive for 3 seconds' (-not $guiProc.HasExited)
-  if (-not $guiProc.HasExited) {
+  $alive = -not $guiProc.HasExited
+  Check 'GUI stayed alive for 3 seconds' $alive
+  if (-not $alive) {
+    Write-Host "GUI exited early with exit code $($guiProc.ExitCode)"
+    foreach ($f in @($guiOut, $guiErr)) {
+      Write-Host "----- $(Split-Path -Leaf $f) -----"
+      if (Test-Path -LiteralPath $f) {
+        $txt = Get-Content -LiteralPath $f -Raw
+        if ($txt) { Write-Host $txt } else { Write-Host '(empty)' }
+      }
+    }
+    $log = Join-Path $data 'install.log'
+    if (Test-Path -LiteralPath $log) { Write-Host '----- install.log (tail) -----'; Get-Content -LiteralPath $log -Tail 20 | Out-Host }
+  }
+  if ($alive) {
     Check 'GUI created a main window' ($guiProc.MainWindowHandle -ne 0)
     [void]$guiProc.CloseMainWindow()
     if (-not $guiProc.WaitForExit(5000)) { $guiProc.Kill(); $guiProc.WaitForExit() }

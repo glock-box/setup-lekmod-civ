@@ -88,6 +88,20 @@ fn parse_local_map_spec(spec: &str, selected_ids: &[String]) -> Result<HashMap<S
     Ok(out)
 }
 
+/// GUI failures are otherwise invisible (no console for a double-clicked exe); keep a copy on disk.
+fn log_gui_error(msg: &str) {
+    let dir = default_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("gui-error.log"))
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -103,6 +117,7 @@ fn main() -> ExitCode {
         if let Err(e) = gui::run_gui(manifest, source, None) {
             attach_parent_console_if_cli();
             eprintln!("Error: {e}");
+            log_gui_error(&e);
             return ExitCode::FAILURE;
         }
         return ExitCode::SUCCESS;
