@@ -1,0 +1,2 @@
+// Embed the application manifest (RT_MANIFEST = 24, resource id 1).
+1 24 "lekmod-setup.manifest"
