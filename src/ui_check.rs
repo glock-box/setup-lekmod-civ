@@ -20,6 +20,7 @@ impl UiMode {
         }
     }
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             UiMode::Auto => "Auto-detect (recommended)",

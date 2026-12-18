@@ -1,657 +1,819 @@
-use crate::custom::{self, CustomModpackRequest, CustomTarget};
-use crate::installer::{default_data_dir, install, load_state, uninstall, InstallRequest, InstallState};
+//! Native Win32 GUI (no GPU / OpenGL / Direct3D dependency).
 use crate::manifest::Manifest;
-use crate::steam::{detect_civ5_path, validate_civ5_path};
-use crate::ui_check::{detect_eui_folder, UiMode};
-use eframe::egui;
-use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
 
-enum WorkerMsg {
-    Log(String),
-    Done(Result<String, String>),
+#[cfg(not(windows))]
+pub fn run_gui(_manifest: Manifest, _source: String, _data_dir: Option<PathBuf>) -> Result<(), String> {
+    eprintln!("GUI is Windows-only; use CLI flags");
+    Err("GUI is Windows-only; use CLI flags".into())
 }
 
-pub struct InstallerApp {
-    manifest: Manifest,
-    manifest_source: String,
-    data_dir: PathBuf,
-    state: InstallState,
+#[cfg(windows)]
+pub use win::run_gui;
 
-    civ5_path: String,
-    selected_lekmod: String, // "" means don't change LEKMOD
-    selected_maps: BTreeMap<String, bool>,
-    remove_lekmap: bool,
-    ui_mode: UiMode,
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use crate::custom::{self, CustomModpackRequest, CustomTarget};
+    use crate::installer::{default_data_dir, install, load_state, uninstall, InstallRequest, InstallState};
+    use crate::steam::{detect_civ5_path, validate_civ5_path};
+    use crate::ui_check::{detect_eui_folder, UiMode};
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::*;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Controls::{InitCommonControlsEx, INITCOMMONCONTROLSEX};
+    use windows_sys::Win32::UI::HiDpi::{
+        GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    use windows_sys::Win32::UI::Controls::*;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    const SS_LEFT: u32 = 0;
 
-    local_lekmod_zip: String,
-    local_lekmap_zip: String,
+    const WM_APP_LOG: u32 = WM_APP + 1;
+    const WM_APP_DONE: u32 = WM_APP + 2;
 
-    custom_enabled: bool,
-    custom_online: bool,
-    custom_local: String,
-    custom_url: String,
-    custom_target: CustomTarget,
+    const ID_CIV_EDIT: i32 = 101;
+    const ID_DETECT: i32 = 102;
+    const ID_BROWSE: i32 = 103;
+    const ID_LEKMOD: i32 = 104;
+    const ID_MAP_BASE: i32 = 200; // + index
+    const ID_MAP_REMOVE: i32 = 260;
+    const ID_UI: i32 = 105;
+    const ID_CUSTOM_ENABLE: i32 = 106;
+    const ID_CUSTOM_LOCAL: i32 = 107;
+    const ID_CUSTOM_ONLINE: i32 = 108;
+    const ID_CUSTOM_PATH: i32 = 109;
+    const ID_BROWSE_FOLDER: i32 = 110;
+    const ID_BROWSE_ZIP: i32 = 111;
+    const ID_CUSTOM_TARGET: i32 = 112;
+    const ID_INSTALL: i32 = 113;
+    const ID_UNINSTALL: i32 = 114;
+    const ID_LOG: i32 = 115;
+    const ID_WARNING: i32 = 116;
+    const ID_PATH_STATUS: i32 = 117;
+    const ID_STATUS: i32 = 118;
 
-    busy: bool,
-    status: String,
-    status_is_err: bool,
-    logs: Vec<String>,
-    rx: Option<Receiver<WorkerMsg>>,
-}
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
 
-impl InstallerApp {
-    pub fn new(manifest: Manifest, manifest_source: String, data_dir: PathBuf) -> Self {
-        let state = load_state(&data_dir);
-        let detected = if !state.civ5_path.is_empty()
-            && validate_civ5_path(std::path::Path::new(&state.civ5_path)).is_ok()
-        {
-            state.civ5_path.clone()
-        } else {
-            detect_civ5_path()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default()
-        };
+    struct Ctl {
+        hwnd: HWND,
+        // layout in logical (96-dpi) units
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    }
 
-        let selected_lekmod = manifest
-            .default_lekmod_id()
-            .unwrap_or("")
-            .to_string();
+    struct App {
+        manifest: Manifest,
+        data_dir: PathBuf,
+        state: InstallState,
+        hwnd: HWND,
+        font: HFONT,
+        bold: HFONT,
+        dpi: u32,
+        ctls: Vec<Ctl>,
+        map_checks: Vec<(HWND, String)>,
+        busy: bool,
+        warning_brush: HBRUSH,
+    }
 
-        let default_maps = manifest.default_lekmap_ids();
-        let mut selected_maps = BTreeMap::new();
-        for entry in &manifest.lekmap {
-            let on = default_maps
-                .iter()
-                .any(|d| d.eq_ignore_ascii_case(&entry.id));
-            selected_maps.insert(entry.id.clone(), on);
-        }
+    unsafe fn create(
+        app: &mut App,
+        class: &str,
+        text: &str,
+        style: u32,
+        ex: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        id: i32,
+        hinst: HINSTANCE,
+    ) -> HWND {
+        let hwnd = CreateWindowExW(
+            ex,
+            wide(class).as_ptr(),
+            wide(text).as_ptr(),
+            WS_CHILD | WS_VISIBLE | style,
+            0,
+            0,
+            10,
+            10,
+            app.hwnd,
+            id as usize as HMENU_LIKE,
+            hinst,
+            std::ptr::null(),
+        );
+        SendMessageW(hwnd, WM_SETFONT, app.font as usize, 1);
+        app.ctls.push(Ctl { hwnd, x, y, w, h });
+        hwnd
+    }
 
-        Self {
-            manifest,
-            manifest_source,
-            data_dir,
-            state,
-            civ5_path: detected,
-            selected_lekmod,
-            selected_maps,
-            remove_lekmap: false,
-            ui_mode: UiMode::Auto,
-            local_lekmod_zip: String::new(),
-            local_lekmap_zip: String::new(),
-            custom_enabled: false,
-            custom_online: false,
-            custom_local: String::new(),
-            custom_url: String::new(),
-            custom_target: CustomTarget::Dlc,
-            busy: false,
-            status: "Ready.".into(),
-            status_is_err: false,
-            logs: Vec::new(),
-            rx: None,
+    #[allow(non_camel_case_types)]
+    type HMENU_LIKE = windows_sys::Win32::UI::WindowsAndMessaging::HMENU;
+
+    unsafe fn layout(app: &App) {
+        let s = |v: i32| (v * app.dpi as i32 + 48) / 96;
+        for c in &app.ctls {
+            MoveWindow(c.hwnd, s(c.x), s(c.y), s(c.w), s(c.h), 1);
         }
     }
 
-    fn start_install(&mut self) {
-        let civ5 = PathBuf::from(self.civ5_path.trim());
+    unsafe fn get_text(hwnd: HWND) -> String {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
+
+    unsafe fn set_text(hwnd: HWND, s: &str) {
+        SetWindowTextW(hwnd, wide(s).as_ptr());
+    }
+
+    unsafe fn checked(hwnd: HWND) -> bool {
+        SendMessageW(hwnd, BM_GETCHECK, 0, 0) == BST_CHECKED as isize
+    }
+
+    unsafe fn set_checked(hwnd: HWND, on: bool) {
+        SendMessageW(hwnd, BM_SETCHECK, if on { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
+    }
+
+    unsafe fn combo_sel(hwnd: HWND) -> i32 {
+        SendMessageW(hwnd, CB_GETCURSEL, 0, 0) as i32
+    }
+
+    unsafe fn enable(hwnd: HWND, on: bool) {
+        EnableWindow(hwnd, on as i32);
+    }
+
+    unsafe fn child(app: &App, id: i32) -> HWND {
+        GetDlgItem(app.hwnd, id)
+    }
+
+    unsafe fn append_log(app: &App, line: &str) {
+        let log = child(app, ID_LOG);
+        let len = GetWindowTextLengthW(log) as usize;
+        SendMessageW(log, EM_SETSEL, len, len as isize);
+        let text = format!("{line}\r\n");
+        SendMessageW(log, EM_REPLACESEL, 0, wide(&text).as_ptr() as isize);
+        SendMessageW(log, EM_SCROLLCARET, 0, 0);
+    }
+
+    unsafe fn update_path_status(app: &App) {
+        let p = get_text(child(app, ID_CIV_EDIT));
+        let label = child(app, ID_PATH_STATUS);
+        match validate_civ5_path(Path::new(p.trim())) {
+            Ok(()) => {
+                let eui = detect_eui_folder(Path::new(p.trim()));
+                let msg = match eui {
+                    Some(f) => format!("Valid Civ V folder (EUI detected: Assets\\DLC\\{f})"),
+                    None => "Valid Civ V folder (Standard UI detected)".to_string(),
+                };
+                set_text(label, &msg);
+            }
+            Err(e) => set_text(label, &e),
+        }
+        update_buttons(app);
+    }
+
+    unsafe fn has_managed_state(app: &App) -> bool {
+        app.state.active_lekmod.is_some()
+            || !app.state.installed_lekmaps.is_empty()
+            || !app.state.backups.is_empty()
+            || !app.state.custom_modpacks.is_empty()
+    }
+
+    unsafe fn update_buttons(app: &App) {
+        let p = get_text(child(app, ID_CIV_EDIT));
+        let valid = validate_civ5_path(Path::new(p.trim())).is_ok();
+        enable(child(app, ID_INSTALL), !app.busy && valid);
+        enable(child(app, ID_UNINSTALL), !app.busy && has_managed_state(app));
+        enable(child(app, ID_DETECT), !app.busy);
+        enable(child(app, ID_BROWSE), !app.busy);
+    }
+
+    unsafe fn update_custom_controls(app: &App) {
+        let on = checked(child(app, ID_CUSTOM_ENABLE)) && !app.busy;
+        let local = checked(child(app, ID_CUSTOM_LOCAL));
+        for id in [
+            ID_CUSTOM_LOCAL,
+            ID_CUSTOM_ONLINE,
+            ID_CUSTOM_PATH,
+            ID_CUSTOM_TARGET,
+            ID_WARNING,
+        ] {
+            enable(child(app, id), on);
+        }
+        enable(child(app, ID_BROWSE_FOLDER), on && local);
+        enable(child(app, ID_BROWSE_ZIP), on && local);
+    }
+
+    unsafe fn set_busy(app: &mut App, busy: bool) {
+        app.busy = busy;
+        update_buttons(app);
+        update_custom_controls(app);
+        for (h, _) in &app.map_checks {
+            enable(*h, !busy);
+        }
+        for id in [ID_MAP_REMOVE, ID_LEKMOD, ID_UI, ID_CIV_EDIT, ID_CUSTOM_ENABLE] {
+            enable(child(app, id), !busy);
+        }
+        if !busy {
+            update_custom_controls(app);
+        }
+    }
+
+    unsafe fn make_font(bold: bool) -> HFONT {
+        let mut ncm: NONCLIENTMETRICSW = std::mem::zeroed();
+        ncm.cbSize = std::mem::size_of::<NONCLIENTMETRICSW>() as u32;
+        let ok = SystemParametersInfoW(
+            SPI_GETNONCLIENTMETRICS,
+            ncm.cbSize,
+            &mut ncm as *mut _ as *mut c_void,
+            0,
+        );
+        let mut lf = ncm.lfMessageFont;
+        if ok == 0 {
+            lf = std::mem::zeroed();
+            lf.lfHeight = -12;
+            for (i, c) in "Segoe UI".encode_utf16().enumerate() {
+                lf.lfFaceName[i] = c;
+            }
+        }
+        if bold {
+            lf.lfWeight = FW_BOLD as i32;
+        }
+        let f = CreateFontIndirectW(&lf);
+        if f.is_null() {
+            GetStockObject(DEFAULT_GUI_FONT) as HFONT
+        } else {
+            f
+        }
+    }
+
+    unsafe fn build_controls(app: &mut App, hinst: HINSTANCE) {
+        let label = |app: &mut App, text: &str, x, y, w, h| {
+            create(app, "STATIC", text, SS_LEFT, 0, x, y, w, h, -1, hinst)
+        };
+        let heading = |app: &mut App, text: &str, y: i32| {
+            let h = create(app, "STATIC", text, SS_LEFT, 0, 16, y, 580, 18, -1, hinst);
+            SendMessageW(h, WM_SETFONT, app.bold as usize, 1);
+        };
+
+        heading(app, "LEKMOD & Lekmap Installer for Civilization V", 10);
+
+        // 1. Civ V folder
+        heading(app, "1. Civilization V folder", 38);
+        create(app, "EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, 16, 58, 420, 24, ID_CIV_EDIT, hinst);
+        create(app, "BUTTON", "Detect", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 442, 58, 76, 24, ID_DETECT, hinst);
+        create(app, "BUTTON", "Browse...", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 524, 58, 80, 24, ID_BROWSE, hinst);
+        create(app, "STATIC", "", SS_LEFT, 0, 16, 85, 588, 18, ID_PATH_STATUS, hinst);
+
+        // 2. LEKMOD version
+        heading(app, "2. LEKMOD version (one active at a time)", 110);
+        let combo = create(
+            app,
+            "COMBOBOX",
+            "",
+            CBS_DROPDOWNLIST as u32 | WS_TABSTOP | WS_VSCROLL,
+            0,
+            16,
+            130,
+            360,
+            300,
+            ID_LEKMOD,
+            hinst,
+        );
+        SendMessageW(combo, CB_ADDSTRING, 0, wide("(None) - don't install / change LEKMOD").as_ptr() as isize);
+        let mut sel = 0i32;
+        let default = app.manifest.default_lekmod_id().unwrap_or("").to_string();
+        for (i, e) in app.manifest.lekmod.iter().enumerate() {
+            let text = if e.release_date.is_empty() {
+                e.name.clone()
+            } else {
+                format!("{} ({})", e.name, e.release_date)
+            };
+            SendMessageW(combo, CB_ADDSTRING, 0, wide(&text).as_ptr() as isize);
+            if e.id == default {
+                sel = i as i32 + 1;
+            }
+        }
+        SendMessageW(combo, CB_SETCURSEL, sel as usize, 0);
+
+        // 3. Lekmap
+        heading(app, "3. Lekmap packs (optional, latest on by default)", 164);
+        let defaults = app.manifest.default_lekmap_ids();
+        let maps = app.manifest.lekmap.clone();
+        let mut x = 16;
+        for (i, e) in maps.iter().enumerate() {
+            let h = create(
+                app,
+                "BUTTON",
+                &e.name,
+                BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+                0,
+                x,
+                184,
+                120,
+                22,
+                ID_MAP_BASE + i as i32,
+                hinst,
+            );
+            if defaults.iter().any(|d| d.eq_ignore_ascii_case(&e.id)) {
+                set_checked(h, true);
+            }
+            app.map_checks.push((h, e.id.clone()));
+            x += 124;
+        }
+        create(
+            app,
+            "BUTTON",
+            "Remove Lekmap packs installed by this installer",
+            BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+            0,
+            16,
+            208,
+            400,
+            22,
+            ID_MAP_REMOVE,
+            hinst,
+        );
+
+        // 4. UI mode
+        heading(app, "4. UI setup", 238);
+        let ui = create(
+            app,
+            "COMBOBOX",
+            "",
+            CBS_DROPDOWNLIST as u32 | WS_TABSTOP | WS_VSCROLL,
+            0,
+            16,
+            258,
+            260,
+            160,
+            ID_UI,
+            hinst,
+        );
+        for t in ["Auto (ui_check.bat)", "Standard UI", "EUI"] {
+            SendMessageW(ui, CB_ADDSTRING, 0, wide(t).as_ptr() as isize);
+        }
+        SendMessageW(ui, CB_SETCURSEL, 0, 0);
+
+        // 5. Custom modpack
+        create(
+            app,
+            "BUTTON",
+            "Install custom modpack (optional)",
+            BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+            0,
+            16,
+            292,
+            300,
+            22,
+            ID_CUSTOM_ENABLE,
+            hinst,
+        );
+        let warn = create(
+            app,
+            "STATIC",
+            "Warning: Make sure you trust this source.",
+            SS_LEFT,
+            0,
+            320,
+            294,
+            284,
+            20,
+            ID_WARNING,
+            hinst,
+        );
+        SendMessageW(warn, WM_SETFONT, app.bold as usize, 1);
+        create(
+            app,
+            "BUTTON",
+            "Local folder or ZIP",
+            BS_AUTORADIOBUTTON as u32 | WS_GROUP | WS_TABSTOP,
+            0,
+            32,
+            318,
+            150,
+            22,
+            ID_CUSTOM_LOCAL,
+            hinst,
+        );
+        create(app, "BUTTON", "Online URL", BS_AUTORADIOBUTTON as u32 | WS_TABSTOP, 0, 190, 318, 120, 22, ID_CUSTOM_ONLINE, hinst);
+        set_checked(child(app, ID_CUSTOM_LOCAL), true);
+        create(app, "EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, 32, 344, 330, 24, ID_CUSTOM_PATH, hinst);
+        create(app, "BUTTON", "Browse Folder...", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 368, 344, 116, 24, ID_BROWSE_FOLDER, hinst);
+        create(app, "BUTTON", "Browse ZIP...", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 490, 344, 114, 24, ID_BROWSE_ZIP, hinst);
+        label(app, "Install into:", 32, 378, 80, 20);
+        let tgt = create(
+            app,
+            "COMBOBOX",
+            "",
+            CBS_DROPDOWNLIST as u32 | WS_TABSTOP,
+            0,
+            116,
+            374,
+            160,
+            120,
+            ID_CUSTOM_TARGET,
+            hinst,
+        );
+        SendMessageW(tgt, CB_ADDSTRING, 0, wide("Assets\\DLC").as_ptr() as isize);
+        SendMessageW(tgt, CB_ADDSTRING, 0, wide("Assets\\Maps").as_ptr() as isize);
+        SendMessageW(tgt, CB_SETCURSEL, 0, 0);
+
+        // 6. Actions
+        let inst = create(
+            app,
+            "BUTTON",
+            "Install / Switch",
+            BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
+            0,
+            16,
+            410,
+            150,
+            32,
+            ID_INSTALL,
+            hinst,
+        );
+        let _ = inst;
+        create(
+            app,
+            "BUTTON",
+            "Uninstall & Restore",
+            BS_PUSHBUTTON as u32 | WS_TABSTOP,
+            0,
+            176,
+            410,
+            170,
+            32,
+            ID_UNINSTALL,
+            hinst,
+        );
+        create(app, "STATIC", "Ready.", SS_LEFT, 0, 356, 418, 248, 20, ID_STATUS, hinst);
+
+        // 7. Log
+        label(app, "Log", 16, 450, 100, 18);
+        create(
+            app,
+            "EDIT",
+            "",
+            ES_MULTILINE as u32 | ES_READONLY as u32 | WS_VSCROLL | ES_AUTOVSCROLL as u32,
+            WS_EX_CLIENTEDGE,
+            16,
+            470,
+            588,
+            150,
+            ID_LOG,
+            hinst,
+        );
+
+        // Pre-fill Civ V path
+        let detected = if !app.state.civ5_path.is_empty()
+            && validate_civ5_path(Path::new(&app.state.civ5_path)).is_ok()
+        {
+            app.state.civ5_path.clone()
+        } else {
+            detect_civ5_path().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+        };
+        set_text(child(app, ID_CIV_EDIT), &detected);
+        if let Some(ref active) = app.state.active_lekmod {
+            append_log(app, &format!("Currently installed by this installer: LEKMOD {}", active.id));
+        }
+        for c in &app.state.custom_modpacks {
+            append_log(app, &format!("Custom modpack installed: {} (Assets\\{})", c.folder, if c.target == "maps" { "Maps" } else { "DLC" }));
+        }
+        update_path_status(app);
+        update_custom_controls(app);
+    }
+
+    unsafe fn start_install(app: &mut App) {
+        let civ5 = PathBuf::from(get_text(child(app, ID_CIV_EDIT)).trim());
         if let Err(e) = validate_civ5_path(&civ5) {
-            self.status = e;
-            self.status_is_err = true;
+            set_text(child(app, ID_STATUS), &format!("Error: {e}"));
             return;
         }
-
-        let lekmod_id = if self.selected_lekmod.is_empty() {
+        let lsel = combo_sel(child(app, ID_LEKMOD));
+        let lekmod_id = if lsel <= 0 {
             None
         } else {
-            Some(self.selected_lekmod.clone())
+            app.manifest.lekmod.get((lsel - 1) as usize).map(|e| e.id.clone())
         };
-
-        let lekmap_ids: Vec<String> = if self.remove_lekmap {
+        let remove_lekmap = checked(child(app, ID_MAP_REMOVE));
+        let lekmap_ids: Vec<String> = if remove_lekmap {
             Vec::new()
         } else {
-            self.manifest
-                .lekmap
-                .iter()
-                .filter(|e| *self.selected_maps.get(&e.id).unwrap_or(&false))
-                .map(|e| e.id.clone())
-                .collect()
+            app.map_checks.iter().filter(|(h, _)| checked(*h)).map(|(_, id)| id.clone()).collect()
         };
-
-        let local_lekmod_zip = if self.local_lekmod_zip.trim().is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(self.local_lekmod_zip.trim()))
+        let ui_mode = match combo_sel(child(app, ID_UI)) {
+            1 => UiMode::Standard,
+            2 => UiMode::Eui,
+            _ => UiMode::Auto,
         };
-
-        let mut local_lekmap_zips = HashMap::new();
-        if !self.local_lekmap_zip.trim().is_empty() && lekmap_ids.len() == 1 {
-            local_lekmap_zips.insert(
-                lekmap_ids[0].clone(),
-                PathBuf::from(self.local_lekmap_zip.trim()),
-            );
-        }
-
-        let custom_modpack = if self.custom_enabled {
-            let source = if self.custom_online {
-                self.custom_url.trim().to_string()
-            } else {
-                self.custom_local.trim().to_string()
-            };
+        let custom_modpack = if checked(child(app, ID_CUSTOM_ENABLE)) {
+            let source = get_text(child(app, ID_CUSTOM_PATH)).trim().to_string();
             if let Err(e) = custom::classify_source(&source) {
-                self.status = e;
-                self.status_is_err = true;
+                set_text(child(app, ID_STATUS), &format!("Error: {e}"));
+                append_log(app, &format!("Error: {e}"));
                 return;
             }
-            Some(CustomModpackRequest {
-                source,
-                target: self.custom_target,
-            })
+            let target = if combo_sel(child(app, ID_CUSTOM_TARGET)) == 1 {
+                CustomTarget::Maps
+            } else {
+                CustomTarget::Dlc
+            };
+            Some(CustomModpackRequest { source, target })
         } else {
             None
         };
-
+        if lekmod_id.is_none() && lekmap_ids.is_empty() && !remove_lekmap && custom_modpack.is_none() {
+            set_text(child(app, ID_STATUS), "Nothing selected.");
+            return;
+        }
         let req = InstallRequest {
             civ5_path: civ5,
             lekmod_id,
             lekmap_ids,
-            remove_lekmap: self.remove_lekmap,
-            ui_mode: self.ui_mode,
+            remove_lekmap,
+            ui_mode,
             skip_ui_check: false,
-            local_lekmod_zip,
-            local_lekmap_zips,
-            data_dir: self.data_dir.clone(),
+            local_lekmod_zip: None,
+            local_lekmap_zips: HashMap::new(),
+            data_dir: app.data_dir.clone(),
             custom_modpack: custom_modpack.clone(),
         };
-
-        let manifest = self.manifest.clone();
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
-        self.busy = true;
-        self.status = "Installing...".into();
-        self.status_is_err = false;
-        self.logs.clear();
         if let Some(ref c) = custom_modpack {
-            self.logs
-                .push(format!("WARNING: custom modpack from {}. {}", c.source, custom::TRUST_WARNING));
+            append_log(app, &format!("WARNING: custom modpack from {}. {}", c.source, custom::TRUST_WARNING));
         }
+        set_text(child(app, ID_STATUS), "Installing...");
+        set_busy(app, true);
 
+        let manifest = app.manifest.clone();
+        let hwnd = app.hwnd as usize;
         std::thread::spawn(move || {
-            let mut log_fn = |line: &str| {
-                let _ = tx.send(WorkerMsg::Log(line.to_string()));
-            };
-            let res = install(&manifest, &req, &mut log_fn)
+            let h = hwnd as HWND;
+            let mut log = |line: &str| post_log(h, line);
+            let res = install(&manifest, &req, &mut log)
                 .map(|()| "Install complete. Launch Civ V and check Multiplayer for LEKMOD.".to_string());
-            let _ = tx.send(WorkerMsg::Done(res));
+            post_done(h, res);
         });
     }
 
-    fn start_uninstall(&mut self) {
-        let civ5_override = if self.civ5_path.trim().is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(self.civ5_path.trim()))
-        };
-        let data_dir = self.data_dir.clone();
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
-        self.busy = true;
-        self.status = "Uninstalling & restoring backups...".into();
-        self.status_is_err = false;
-        self.logs.clear();
-
+    unsafe fn start_uninstall(app: &mut App) {
+        let civ5 = get_text(child(app, ID_CIV_EDIT)).trim().to_string();
+        let civ5 = if civ5.is_empty() { None } else { Some(PathBuf::from(civ5)) };
+        let data_dir = app.data_dir.clone();
+        set_text(child(app, ID_STATUS), "Uninstalling & restoring backups...");
+        set_busy(app, true);
+        let hwnd = app.hwnd as usize;
         std::thread::spawn(move || {
-            let mut log_fn = |line: &str| {
-                let _ = tx.send(WorkerMsg::Log(line.to_string()));
-            };
-            let res = uninstall(civ5_override.as_deref(), &data_dir, &mut log_fn)
+            let h = hwnd as HWND;
+            let mut log = |line: &str| post_log(h, line);
+            let res = uninstall(civ5.as_deref(), &data_dir, &mut log)
                 .map(|()| "Uninstall complete. Backed-up files restored.".to_string());
-            let _ = tx.send(WorkerMsg::Done(res));
+            post_done(h, res);
         });
     }
-}
 
-impl eframe::App for InstallerApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if let Some(ref rx) = self.rx {
-            let mut finished = false;
-            while let Ok(msg) = rx.try_recv() {
-                match msg {
-                    WorkerMsg::Log(line) => self.logs.push(line),
-                    WorkerMsg::Done(res) => {
-                        self.busy = false;
-                        finished = true;
-                        self.state = load_state(&self.data_dir);
-                        match res {
-                            Ok(msg) => {
-                                self.status = msg;
-                                self.status_is_err = false;
-                            }
-                            Err(err) => {
-                                self.status = format!("Error: {err}");
-                                self.status_is_err = true;
-                            }
-                        }
-                    }
-                }
-            }
-            if finished {
-                self.rx = None;
-            } else {
-                ctx.request_repaint();
+    fn post_log(hwnd: HWND, line: &str) {
+        let boxed = Box::into_raw(Box::new(line.to_string()));
+        unsafe {
+            if PostMessageW(hwnd, WM_APP_LOG, 0, boxed as isize) == 0 {
+                drop(Box::from_raw(boxed));
             }
         }
+    }
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-          egui::ScrollArea::vertical().id_salt("main_scroll").show(ui, |ui| {
-            ui.heading("LEKMOD & Lekmap Installer for Civilization V");
-            ui.label(
-                egui::RichText::new(format!(
-                    "Manifest: {}  |  Data: {}",
-                    self.manifest_source,
-                    self.data_dir.display()
-                ))
-                .small()
-                .weak(),
-            );
-
-            if let Some(ref active) = self.state.active_lekmod {
-                let maps: Vec<String> = self.state.installed_lekmaps.keys().cloned().collect();
-                let maps_txt = if maps.is_empty() {
-                    "none".to_string()
-                } else {
-                    maps.join(", ")
-                };
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Currently managed: LEKMOD {} ({})  |  Lekmap: {}  |  Backups: {}",
-                        active.id,
-                        active.folder,
-                        maps_txt,
-                        self.state.backups.len()
-                    ))
-                    .small()
-                    .color(egui::Color32::from_rgb(100, 190, 120)),
-                );
+    fn post_done(hwnd: HWND, res: Result<String, String>) {
+        let boxed = Box::into_raw(Box::new(res));
+        unsafe {
+            if PostMessageW(hwnd, WM_APP_DONE, 0, boxed as isize) == 0 {
+                drop(Box::from_raw(boxed));
             }
+        }
+    }
 
-            ui.separator();
+    unsafe fn pick_folder(_app: &App, title: &str) -> Option<String> {
+        rfd::FileDialog::new()
+            .set_title(title)
+            .pick_folder()
+            .map(|p| p.to_string_lossy().to_string())
+    }
 
-            // 1. Civ V Path
-            ui.label(egui::RichText::new("1. Civilization V Folder").strong());
-            ui.horizontal(|ui| {
-                ui.add_enabled(
-                    !self.busy,
-                    egui::TextEdit::singleline(&mut self.civ5_path)
-                        .desired_width(ui.available_width() - 155.0),
-                );
-                if ui.add_enabled(!self.busy, egui::Button::new("Detect")).clicked() {
-                    if let Some(p) = detect_civ5_path() {
-                        self.civ5_path = p.to_string_lossy().to_string();
-                        self.status = "Detected Civilization V via Steam.".into();
-                        self.status_is_err = false;
-                    } else {
-                        self.status = "Could not auto-detect Civ V; use Browse.".into();
-                        self.status_is_err = true;
-                    }
+    unsafe fn on_command(app: &mut App, id: i32, code: u32) {
+        match id {
+            ID_DETECT if code == BN_CLICKED => {
+                match detect_civ5_path() {
+                    Some(p) => set_text(child(app, ID_CIV_EDIT), &p.to_string_lossy()),
+                    None => set_text(child(app, ID_STATUS), "Could not auto-detect Civ V; use Browse..."),
                 }
-                if ui.add_enabled(!self.busy, egui::Button::new("Browse...")).clicked() {
-                    if let Some(folder) = rfd::FileDialog::new()
-                        .set_title("Select Sid Meier's Civilization V folder")
-                        .pick_folder()
-                    {
-                        self.civ5_path = folder.to_string_lossy().to_string();
-                    }
-                }
-            });
-
-            let path_check = validate_civ5_path(std::path::Path::new(self.civ5_path.trim()));
-            match &path_check {
-                Ok(()) => {
-                    let eui = detect_eui_folder(std::path::Path::new(self.civ5_path.trim()));
-                    let ui_note = match eui {
-                        Some(f) => format!("Valid Civ V install (detected EUI: Assets\\DLC\\{f})"),
-                        None => "Valid Civ V install (detected Standard UI)".to_string(),
-                    };
-                    ui.label(
-                        egui::RichText::new(ui_note)
-                            .small()
-                            .color(egui::Color32::from_rgb(100, 190, 120)),
-                    );
-                }
-                Err(msg) => {
-                    ui.label(
-                        egui::RichText::new(msg)
-                            .small()
-                            .color(egui::Color32::from_rgb(220, 100, 90)),
-                    );
+                update_path_status(app);
+            }
+            ID_BROWSE if code == BN_CLICKED => {
+                if let Some(p) = pick_folder(app, "Select Sid Meier's Civilization V folder") {
+                    set_text(child(app, ID_CIV_EDIT), &p);
+                    update_path_status(app);
                 }
             }
-
-            ui.add_space(6.0);
-
-            // 2. LEKMOD Version
-            ui.label(egui::RichText::new("2. LEKMOD Version (one active at a time)").strong());
-            ui.add_enabled_ui(!self.busy, |ui| {
-                let selected_label = if self.selected_lekmod.is_empty() {
-                    "Don't install / change LEKMOD".to_string()
-                } else {
-                    self.manifest
-                        .find_lekmod(&self.selected_lekmod)
-                        .map(|e| {
-                            if e.release_date.is_empty() {
-                                e.name.clone()
-                            } else {
-                                format!("{} ({})", e.name, e.release_date)
-                            }
-                        })
-                        .unwrap_or_else(|| self.selected_lekmod.clone())
-                };
-                egui::ComboBox::from_id_salt("lekmod_version_combo")
-                    .selected_text(selected_label)
-                    .width(340.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.selected_lekmod,
-                            String::new(),
-                            "Don't install / change LEKMOD",
-                        );
-                        for entry in &self.manifest.lekmod {
-                            let label = if entry.release_date.is_empty() {
-                                entry.name.clone()
-                            } else {
-                                format!("{} ({})", entry.name, entry.release_date)
-                            };
-                            ui.selectable_value(&mut self.selected_lekmod, entry.id.clone(), label);
-                        }
-                    });
-            });
-
-            ui.add_space(6.0);
-
-            // 3. Map Packs
-            ui.label(egui::RichText::new("3. Map Packs (optional, Lekmap on by default)").strong());
-            ui.add_enabled_ui(!self.busy, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for entry in &self.manifest.lekmap {
-                        let checked = self.selected_maps.entry(entry.id.clone()).or_insert(false);
-                        ui.add_enabled(
-                            !self.remove_lekmap,
-                            egui::Checkbox::new(checked, &entry.name),
-                        );
-                    }
-                });
-                ui.checkbox(
-                    &mut self.remove_lekmap,
-                    "Remove Lekmap packs installed by this installer",
-                );
-            });
-
-            ui.add_space(6.0);
-
-            // 4. UI Mode
-            ui.label(egui::RichText::new("4. UI Setup (ui_check.bat)").strong());
-            ui.add_enabled_ui(!self.busy, |ui| {
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut self.ui_mode, UiMode::Auto, UiMode::Auto.label());
-                    ui.radio_value(&mut self.ui_mode, UiMode::Standard, UiMode::Standard.label());
-                    ui.radio_value(&mut self.ui_mode, UiMode::Eui, UiMode::Eui.label());
-                });
-            });
-
-            ui.add_space(4.0);
-
-            // Advanced local zips
-            ui.collapsing("Advanced: use already-downloaded local ZIP files", |ui| {
-                ui.add_enabled_ui(!self.busy, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Local LEKMOD zip:");
-                        ui.text_edit_singleline(&mut self.local_lekmod_zip);
-                        if ui.button("Pick...").clicked() {
-                            if let Some(f) = rfd::FileDialog::new()
-                                .add_filter("ZIP", &["zip"])
-                                .pick_file()
-                            {
-                                self.local_lekmod_zip = f.to_string_lossy().to_string();
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Local Lekmap zip:");
-                        ui.text_edit_singleline(&mut self.local_lekmap_zip);
-                        if ui.button("Pick...").clicked() {
-                            if let Some(f) = rfd::FileDialog::new()
-                                .add_filter("ZIP", &["zip"])
-                                .pick_file()
-                            {
-                                self.local_lekmap_zip = f.to_string_lossy().to_string();
-                            }
-                        }
-                    });
-                });
-            });
-
-            ui.add_space(6.0);
-
-            // 5. Optional custom modpack
-            ui.add_enabled_ui(!self.busy, |ui| {
-                ui.checkbox(
-                    &mut self.custom_enabled,
-                    egui::RichText::new("Custom modpack (optional)").strong(),
-                );
-                if self.custom_enabled {
-                    egui::Frame::NONE
-                        .fill(egui::Color32::from_rgb(120, 70, 0))
-                        .inner_margin(egui::Margin::same(8))
-                        .corner_radius(egui::CornerRadius::same(4))
-                        .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(format!("WARNING: {}", custom::TRUST_WARNING))
-                                    .strong()
-                                    .size(16.0)
-                                    .color(egui::Color32::from_rgb(255, 230, 120)),
-                            );
-                            ui.label(
-                                egui::RichText::new(
-                                    "Custom modpacks are not checked or verified by this installer.",
-                                )
-                                .color(egui::Color32::WHITE),
-                            );
-                        });
-
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut self.custom_online, false, "Local folder or ZIP");
-                        ui.radio_value(&mut self.custom_online, true, "Online URL");
-                    });
-                    if !self.custom_online {
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.custom_local)
-                                    .hint_text("Folder or .zip path")
-                                    .desired_width(ui.available_width() - 230.0),
-                            );
-                            if ui.button("Browse Folder...").clicked() {
-                                if let Some(f) = rfd::FileDialog::new()
-                                    .set_title("Select custom modpack folder")
-                                    .pick_folder()
-                                {
-                                    self.custom_local = f.to_string_lossy().to_string();
-                                }
-                            }
-                            if ui.button("Browse ZIP...").clicked() {
-                                if let Some(f) = rfd::FileDialog::new()
-                                    .set_title("Select custom modpack ZIP")
-                                    .add_filter("ZIP", &["zip"])
-                                    .pick_file()
-                                {
-                                    self.custom_local = f.to_string_lossy().to_string();
-                                }
-                            }
-                        });
-                    } else {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.custom_url)
-                                .hint_text("https://example.com/my-modpack.zip")
-                                .desired_width(f32::INFINITY),
-                        );
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label("Install into:");
-                        ui.radio_value(
-                            &mut self.custom_target,
-                            CustomTarget::Dlc,
-                            CustomTarget::Dlc.label(),
-                        );
-                        ui.radio_value(
-                            &mut self.custom_target,
-                            CustomTarget::Maps,
-                            CustomTarget::Maps.label(),
-                        );
-                    });
-                    let src = if self.custom_online {
-                        self.custom_url.trim()
-                    } else {
-                        self.custom_local.trim()
-                    };
-                    if !src.is_empty() {
-                        if let Err(e) = custom::classify_source(src) {
-                            ui.label(
-                                egui::RichText::new(e)
-                                    .small()
-                                    .color(egui::Color32::from_rgb(220, 100, 90)),
-                            );
-                        }
-                    }
+            ID_CIV_EDIT if code == EN_CHANGE => update_path_status(app),
+            ID_CUSTOM_ENABLE | ID_CUSTOM_LOCAL | ID_CUSTOM_ONLINE if code == BN_CLICKED => {
+                update_custom_controls(app)
+            }
+            ID_BROWSE_FOLDER if code == BN_CLICKED => {
+                if let Some(p) = pick_folder(app, "Select custom modpack folder") {
+                    set_text(child(app, ID_CUSTOM_PATH), &p);
                 }
-            });
-
-            ui.separator();
-
-            // Action Buttons
-            ui.horizontal(|ui| {
-                let can_install = !self.busy && path_check.is_ok();
-                if ui
-                    .add_enabled(
-                        can_install,
-                        egui::Button::new(egui::RichText::new("Install / Switch").strong())
-                            .min_size(egui::vec2(140.0, 32.0)),
-                    )
-                    .clicked()
+            }
+            ID_BROWSE_ZIP if code == BN_CLICKED => {
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_title("Select custom modpack ZIP")
+                    .add_filter("ZIP", &["zip"])
+                    .pick_file()
                 {
-                    self.start_install();
+                    set_text(child(app, ID_CUSTOM_PATH), &p.to_string_lossy());
                 }
-
-                let has_state = self.state.active_lekmod.is_some()
-                    || !self.state.installed_lekmaps.is_empty()
-                    || !self.state.backups.is_empty()
-                || !self.state.custom_modpacks.is_empty();
-                if ui
-                    .add_enabled(
-                        !self.busy && has_state,
-                        egui::Button::new("Uninstall & Restore Backups")
-                            .min_size(egui::vec2(190.0, 32.0)),
-                    )
-                    .clicked()
-                {
-                    self.start_uninstall();
+            }
+            ID_MAP_REMOVE if code == BN_CLICKED => {
+                let rm = checked(child(app, ID_MAP_REMOVE));
+                for (h, _) in &app.map_checks {
+                    enable(*h, !rm && !app.busy);
                 }
+            }
+            ID_INSTALL if code == BN_CLICKED => start_install(app),
+            ID_UNINSTALL if code == BN_CLICKED => start_uninstall(app),
+            _ => {}
+        }
+    }
 
-                if self.busy {
-                    ui.spinner();
+    unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if msg == WM_NCCREATE {
+            let cs = lparam as *const CREATESTRUCTW;
+            let app = (*cs).lpCreateParams as *mut App;
+            (*app).hwnd = hwnd;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let app = &mut *ptr;
+        match msg {
+            WM_COMMAND => {
+                let id = (wparam & 0xffff) as i32;
+                let code = ((wparam >> 16) & 0xffff) as u32;
+                on_command(app, id, code);
+                0
+            }
+            WM_CTLCOLORSTATIC => {
+                let ctl = lparam as HWND;
+                let hdc = wparam as HDC;
+                if ctl == child(app, ID_WARNING) {
+                    SetTextColor(hdc, 0x0000_55CC); // amber/red (BGR)
+                    SetBkMode(hdc, TRANSPARENT as i32);
+                    return GetSysColorBrush(COLOR_BTNFACE) as isize;
                 }
-            });
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_APP_LOG => {
+                let s = Box::from_raw(lparam as *mut String);
+                append_log(app, &s);
+                0
+            }
+            WM_APP_DONE => {
+                let res = Box::from_raw(lparam as *mut Result<String, String>);
+                app.state = load_state(&app.data_dir);
+                match *res {
+                    Ok(m) => {
+                        set_text(child(app, ID_STATUS), &m);
+                        append_log(app, &m);
+                    }
+                    Err(e) => {
+                        set_text(child(app, ID_STATUS), &format!("Error: {e}"));
+                        append_log(app, &format!("ERROR: {e}"));
+                    }
+                }
+                set_busy(app, false);
+                0
+            }
+            WM_DPICHANGED => {
+                app.dpi = (wparam & 0xffff) as u32;
+                let r = &*(lparam as *const RECT);
+                SetWindowPos(hwnd, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                layout(app);
+                0
+            }
+            WM_CLOSE => {
+                DestroyWindow(hwnd);
+                0
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
 
-            ui.add_space(4.0);
-            let status_color = if self.status_is_err {
-                egui::Color32::from_rgb(220, 100, 90)
-            } else {
-                egui::Color32::from_rgb(130, 195, 255)
+    pub fn run_gui(manifest: Manifest, _source: String, data_dir: Option<PathBuf>) -> Result<(), String> {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let icc = INITCOMMONCONTROLSEX {
+                dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: 0x0000_FFFF,
             };
-            ui.label(egui::RichText::new(&self.status).color(status_color));
+            InitCommonControlsEx(&icc);
 
-            ui.separator();
-            ui.label(egui::RichText::new("Log").small().strong());
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    for line in &self.logs {
-                        ui.label(egui::RichText::new(line).monospace().small());
-                    }
-                });
-          });
-        });
-    }
-}
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let class_name = wide("LekmodSetupWindow");
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(wndproc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: LoadIconW(std::ptr::null_mut(), IDI_APPLICATION),
+                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+                hbrBackground: (COLOR_BTNFACE + 1) as usize as HBRUSH,
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class_name.as_ptr(),
+            };
+            if RegisterClassW(&wc) == 0 {
+                return Err("RegisterClassW failed".into());
+            }
 
-/// Pick a wgpu adapter: hardware first (discrete, integrated, virtual, other), then a
-/// software/CPU adapter (Microsoft WARP on Windows). Only adapters that can present to
-/// the window surface are considered.
-fn select_adapter(
-    adapters: &[eframe::wgpu::Adapter],
-    surface: Option<&eframe::wgpu::Surface<'_>>,
-) -> Result<eframe::wgpu::Adapter, String> {
-    use eframe::wgpu::DeviceType;
-    let supported = |a: &&eframe::wgpu::Adapter| match surface {
-        Some(s) => a.is_surface_supported(s),
-        None => true,
-    };
-    let rank = |a: &eframe::wgpu::Adapter| match a.get_info().device_type {
-        DeviceType::DiscreteGpu => 0,
-        DeviceType::IntegratedGpu => 1,
-        DeviceType::VirtualGpu => 2,
-        DeviceType::Other => 3,
-        DeviceType::Cpu => 4,
-    };
-    let chosen = adapters
-        .iter()
-        .filter(supported)
-        .min_by_key(|a| rank(a))
-        .cloned();
-    match chosen {
-        Some(a) => Ok(a),
-        None => {
-            let seen: Vec<String> = adapters
-                .iter()
-                .map(|a| {
-                    let i = a.get_info();
-                    format!("{} ({:?}, {:?})", i.name, i.backend, i.device_type)
-                })
-                .collect();
-            Err(format!(
-                "no wgpu adapter can present to the window; adapters seen: [{}]",
-                seen.join(", ")
-            ))
+            let data_dir = data_dir.unwrap_or_else(default_data_dir);
+            let mut app = Box::new(App {
+                state: load_state(&data_dir),
+                manifest,
+                data_dir,
+                hwnd: std::ptr::null_mut(),
+                font: std::ptr::null_mut(),
+                bold: std::ptr::null_mut(),
+                dpi: 96,
+                ctls: Vec::new(),
+                map_checks: Vec::new(),
+                busy: false,
+                warning_brush: std::ptr::null_mut(),
+            });
+            let _ = &app.warning_brush;
+            let _ = COLORREF_DUMMY;
+
+            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+            let dpi = GetDpiForSystem();
+            app.dpi = if dpi == 0 { 96 } else { dpi };
+            let s = |v: i32| (v * app.dpi as i32 + 48) / 96;
+            let mut rect = RECT { left: 0, top: 0, right: s(620), bottom: s(632) };
+            AdjustWindowRectEx(&mut rect, style, 0, 0);
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            let sx = GetSystemMetrics(SM_CXSCREEN);
+            let sy = GetSystemMetrics(SM_CYSCREEN);
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                wide("LEKMOD Installer for Civilization V").as_ptr(),
+                style | WS_CLIPCHILDREN,
+                ((sx - w) / 2).max(0),
+                ((sy - h) / 2).max(0),
+                w,
+                h,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                &mut *app as *mut App as *const c_void,
+            );
+            if hwnd.is_null() {
+                return Err("CreateWindowExW failed".into());
+            }
+            app.font = make_font(false);
+            app.bold = make_font(true);
+            build_controls(&mut app, hinst);
+            layout(&app);
+            ShowWindow(hwnd, SW_SHOW);
+            UpdateWindow(hwnd);
+
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                if IsDialogMessageW(hwnd, &msg) == 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            Ok(())
         }
     }
-}
 
-pub fn run_gui(manifest: Manifest, manifest_source: String, data_dir: Option<PathBuf>) -> Result<(), String> {
-    let data = data_dir.unwrap_or_else(default_data_dir);
-    // wgpu renderer (Direct3D 12 on Windows). Hardware adapters are preferred; if none is
-    // usable with the window surface (e.g. Windows VMs / CI runners whose only adapter is the
-    // Microsoft Basic Render Driver / WARP, reported as DeviceType::Cpu), fall back to the
-    // software adapter via native_adapter_selector.
-    let mut create_new = eframe::egui_wgpu::WgpuSetupCreateNew::default();
-    create_new.instance_descriptor.backends =
-        eframe::wgpu::Backends::PRIMARY | eframe::wgpu::Backends::GL;
-    create_new.power_preference = eframe::wgpu::PowerPreference::LowPower;
-    create_new.native_adapter_selector = Some(std::sync::Arc::new(select_adapter));
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([680.0, 720.0])
-            .with_min_inner_size([540.0, 480.0]),
-        renderer: eframe::Renderer::Wgpu,
-        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
-            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(create_new),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    eframe::run_native(
-        "LEKMOD Installer for Civilization V",
-        options,
-        Box::new(move |_cc| Ok(Box::new(InstallerApp::new(manifest, manifest_source, data)))),
-    )
-    .map_err(|e| format!("GUI failed to start: {e}"))
+    const COLORREF_DUMMY: COLORREF = 0;
 }
