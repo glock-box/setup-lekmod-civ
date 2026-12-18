@@ -42,6 +42,10 @@ jobs:
           & $exe --list | Out-Host
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Integration test on real Windows (CLI, Steam registry detection, install, ui_check.bat, custom modpack, uninstall, GUI startup)
+        shell: pwsh
+        run: ./tests/windows-integration.ps1 -Exe target/release/lekmod-setup.exe
+
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
