@@ -1,0 +1,62 @@
+name: Build Windows installer
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write   # needed to attach the installer to a release on v* tags
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate versions.json
+        shell: pwsh
+        run: python installer/validate_manifest.py
+
+      - name: Parse-check the PowerShell engine
+        shell: pwsh
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD/installer/lekmod-setup.ps1", [ref]$null, [ref]$errors)
+          if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.ToString() }; exit 1 }
+          Write-Host "lekmod-setup.ps1 parses cleanly"
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $version = "1.0.0"
+          if ("${{ github.ref_type }}" -eq "tag") { $version = "${{ github.ref_name }}".TrimStart("v") }
+          ./installer/build.ps1 -Version $version
+
+      - name: Smoke test (silent install into a fake Civ V folder, local zips, uninstall)
+        shell: pwsh
+        run: ./installer/smoke-test.ps1
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LekmodCivSetup
+          path: dist/*.exe
+          if-no-files-found: error
+
+      - name: Attach installer to GitHub release
+        if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "${{ github.ref_name }}" 2>$null
+          if ($LASTEXITCODE -ne 0) { gh release create "${{ github.ref_name }}" --generate-notes --title "${{ github.ref_name }}" }
+          gh release upload "${{ github.ref_name }}" dist/*.exe --clobber

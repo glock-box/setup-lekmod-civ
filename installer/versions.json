@@ -1,0 +1,169 @@
+{
+  "_comment": "Versions offered by the installer. Newest first. drive_id values come from the official LEKMOD installer's version lists (EnormousApplePie/Lekmod, LekmodInstaller/github_setup). sha256 values were computed from the downloaded zips on 2026-12-17. Use \"url\" instead of drive_id for a direct https link.",
+  "upstream_lekmod_versions_url": "https://raw.githubusercontent.com/EnormousApplePie/Lekmod/main/LekmodInstaller/github_setup/versions.json",
+  "upstream_lekmap_versions_url": "https://raw.githubusercontent.com/EnormousApplePie/Lekmod/main/LekmodInstaller/github_setup/lekmap_versions.json",
+  "lekmod": [
+    {
+      "id": "v35.4",
+      "name": "LEKMOD v35.4",
+      "folder": "LEKMOD_v35.4",
+      "release_date": "2026-10-01",
+      "drive_id": "1ykK617eAA6oFIHKnPcPBbBglppwd5_Xp",
+      "url": "",
+      "sha256": "41944c5e763030b3d53b6b97d4fb808c72bdf967e1c11b18cade26234c3a2aef",
+      "default": true
+    },
+    {
+      "id": "v35.3",
+      "name": "LEKMOD v35.3",
+      "folder": "LEKMOD_v35.3",
+      "release_date": "2026-09-05",
+      "drive_id": "1hSnnKNc5UxVDKcSrIqEKXQRUIJsJOe-Z",
+      "url": "",
+      "sha256": "f30586eaea5f9ed02e0140be2f2bf253c59701a526387ab7d2bbe161d093d472",
+      "default": false
+    },
+    {
+      "id": "v35.2",
+      "name": "LEKMOD v35.2",
+      "folder": "LEKMOD_v35.2",
+      "release_date": "2026-08-21",
+      "drive_id": "1JD5PF5eQOFHV0DG4vYvqfAes20D-Gz4Y",
+      "url": "",
+      "sha256": "c84bc7d94fe85903bedded0f6b9728cdd6bd3215add6eb55dc56b40cb35f8d3b",
+      "default": false
+    },
+    {
+      "id": "v35.1",
+      "name": "LEKMOD v35.1",
+      "folder": "LEKMOD_v35.1",
+      "release_date": "2026-08-18",
+      "drive_id": "1eeiZ567EQtPIlO8-V2HUW6Z90-yQ0nkR",
+      "url": "",
+      "sha256": "3306a4cec6f9f7a50580d62f258d69fc46d97404306a4c98a8ddf2c402cde142",
+      "default": false
+    },
+    {
+      "id": "v35.0",
+      "name": "LEKMOD v35.0",
+      "folder": "LEKMOD_v35.0",
+      "release_date": "2026-08-17",
+      "drive_id": "15YcezyseL6AJTzBfc4vpmKWd1lPsvzql",
+      "url": "",
+      "sha256": "60f48556067f7e9e09f4666174db1491000cf478e42211bc13afaf0c203eabfa",
+      "default": false
+    },
+    {
+      "id": "v34.15",
+      "name": "LEKMOD v34.15",
+      "folder": "LEKMOD_v34.15",
+      "release_date": "2026-04-19",
+      "drive_id": "1WmN6Q3n8U_einmnJj7SNchLmXq777C0f",
+      "url": "",
+      "sha256": "d3b8983ca130114293b9d21375d4249cb645ef7f983e25f1e720554a56ac152b",
+      "default": false
+    },
+    {
+      "id": "v34.14",
+      "name": "LEKMOD v34.14",
+      "folder": "LEKMOD_v34.14",
+      "release_date": "2026-04-16",
+      "drive_id": "13nHF5dP1AoEjGhpoCpS3LWxIVJ3mW8Uq",
+      "url": "",
+      "sha256": "9e2a1891a48907be0632e81a68f6ca15b0bda553bfd918368b3e2c2e96c1c88e",
+      "default": false
+    },
+    {
+      "id": "v34.13",
+      "name": "LEKMOD v34.13",
+      "folder": "LEKMOD_v34.13",
+      "release_date": "2026-04-14",
+      "drive_id": "1iN_kcuJmmlDqfAccF0lOHONr-Wb3fZ10",
+      "url": "",
+      "sha256": "2772fff2c9cdc19b42bbab94f0ee4a96cc9547127622d3d644b563a2f45995f6",
+      "default": false
+    },
+    {
+      "id": "v34.12",
+      "name": "LEKMOD v34.12",
+      "folder": "LEKMOD_v34.12",
+      "release_date": "2026-03-29",
+      "drive_id": "1mft071bFXUYhzBSvGejJdCerMBjv57i5",
+      "url": "",
+      "sha256": "8c41e6332e628810b6cad176433dee27e4e1b0aeeee721d4d15781793d649769",
+      "default": false
+    },
+    {
+      "id": "v34.11",
+      "name": "LEKMOD v34.11",
+      "folder": "LEKMOD_v34.11",
+      "release_date": "2025-12-14",
+      "drive_id": "1qPs3LV3YNypIXPitn2x7vxb_pZjvDX6Y",
+      "url": "",
+      "sha256": "33dc1562f5387f64bd674af0dbf12031752e64885a22dea1df8be55a945b1105",
+      "default": false
+    },
+    {
+      "id": "v34.10",
+      "name": "LEKMOD v34.10",
+      "folder": "LEKMOD_v34.10",
+      "release_date": "2025-12-01",
+      "drive_id": "1fYFaPG3pJ5w_sbK2y54x7vUnhKsNk80S",
+      "url": "",
+      "sha256": "c9581a08eee55f7fc8da9010641a1bbcea0940daf4393be292f5602a917da98b",
+      "default": false
+    },
+    {
+      "id": "v34.9",
+      "name": "LEKMOD v34.9",
+      "folder": "LEKMOD_v34.9",
+      "release_date": "2025-10-28",
+      "drive_id": "1bXIV0Rwm0SZcswPoo3ymxBZF9lryc425",
+      "url": "",
+      "sha256": "7f103db88d8e4f0f8deeb94605e7f046d16e1c0b3bae075e1b2c1a85213a8f1b",
+      "default": false
+    }
+  ],
+  "lekmap": [
+    {
+      "id": "v6.3",
+      "name": "Lekmap v6.3",
+      "folder": "Lekmap v6.3",
+      "release_date": "2026-10-01",
+      "drive_id": "1QJYm43mCfu9GWL6R3C4FlQNx1NJcSFiV",
+      "url": "",
+      "sha256": "dba43cd4fde1c3ee95835095e2ddd0f575c793209550cef44dde45d0051ed4dd",
+      "default": true
+    },
+    {
+      "id": "v6.2",
+      "name": "Lekmap v6.2",
+      "folder": "Lekmap v6.2",
+      "release_date": "2026-09-05",
+      "drive_id": "1RBrkXWd107ifzgZEqaf_J8U0RLEQoKWo",
+      "url": "",
+      "sha256": "76522b0a9cd931db10c9d24b1ebeb2cc815feec7fb19b55dc500d43c5db25437",
+      "default": false
+    },
+    {
+      "id": "v6.1",
+      "name": "Lekmap v6.1",
+      "folder": "Lekmap v6.1",
+      "release_date": "2026-08-21",
+      "drive_id": "1kVy5E2FEnsZ7zeKhQCXCSfPEOaikRtaz",
+      "url": "",
+      "sha256": "f731c9a5efc6911f2f97e818133145d458f4767e35ed42bcc186c6edb5fe0058",
+      "default": false
+    },
+    {
+      "id": "v6.0",
+      "name": "Lekmap v6.0",
+      "folder": "Lekmap v6.0",
+      "release_date": "2026-08-17",
+      "drive_id": "1Qn4jeQRWxEgZ_jHrql4vlMV5v0nYy-cl",
+      "url": "",
+      "sha256": "4800b4133ccc1ee33004be0cf9ac4f70fcde2f50ad0e12a6f86f89781ae9c6fe",
+      "default": false
+    }
+  ]
+}
