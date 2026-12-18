@@ -1,0 +1,65 @@
+name: Build & Release Windows Installer
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write # required to create/upload GitHub Release assets on v* tags
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release exe
+        run: cargo build --release --locked
+
+      - name: Stage & smoke-test exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $exe = "dist/lekmod-setup.exe"
+          Copy-Item "target/release/lekmod-setup.exe" $exe -Force
+          $out = & $exe --version
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $exe --list | Out-Host
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lekmod-setup-windows-x64
+          path: dist/lekmod-setup.exe
+          if-no-files-found: error
+
+      - name: Attach installer to GitHub Release
+        if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $asset = "dist/lekmod-setup-$tag-x64.exe"
+          Copy-Item "dist/lekmod-setup.exe" $asset -Force
+          gh release view "$tag" 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create "$tag" --generate-notes --title "$tag"
+          }
+          gh release upload "$tag" "$asset" --clobber

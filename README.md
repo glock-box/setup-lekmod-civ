@@ -106,63 +106,52 @@ Assets\Maps\Lekmap v34_15\
 
 ---
 
-## Windows installer
+## Windows Installer (`lekmod-setup.exe`)
 
-`installer/` builds **LekmodCivSetup**, a Windows installer (`.exe`) that does steps 1–3 above for you:
+This repository builds **`lekmod-setup.exe`**, a single, standalone, double-clickable Rust Windows executable (~3.6 MB, no runtime dependencies) that automates installing, switching, and uninstalling LEKMOD and Lekmap.
 
-- Finds Civilization V through Steam (registry + `steamapps\libraryfolders.vdf`), with a folder picker if it can't.
-- Lets you pick **which LEKMOD version** to install (v34.9 – v35.4) and **which Lekmap pack(s)** (v6.0 – v6.3, any combination).
-- Downloads the chosen zips from the same Google Drive files the official LEKMOD installer uses, checks their SHA-256, and caches them in `%ProgramData%\LekmodCivSetup\downloads`.
-- Installs LEKMOD into `Assets\DLC\LEKMOD_<version>\` and runs its `ui_check.bat` (which picks the Standard UI or EUI files, same as the manual guide).
-- Installs each chosen Lekmap into `Assets\Maps\Lekmap <version>\`.
+### What it does
 
-### Why an .exe and not an .msi
+- **Auto-detects Civilization V** via the Windows registry (`HKCU\Software\Valve\Steam`, `HKLM\SOFTWARE\WOW6432Node\Valve\Steam`), `steamapps\libraryfolders.vdf`, `appmanifest_8930.acf`, and default Steam paths, with a native folder picker fallback. Validates that both `CivilizationV.exe` and `Assets\DLC` exist.
+- **Version switching** — keeps exactly one active LEKMOD version in `Assets\DLC\LEKMOD_<version>\`, offering v34.9 – v35.4 via `versions.json`.
+- **Optional map packs** — lets you select any combination of Lekmap packs (v6.0 – v6.3), with the latest Lekmap (**v6.3**) enabled by default.
+- **Verified downloads** — downloads the official LEKMOD/Lekmap ZIPs on demand, verifies their SHA-256 checksums, and caches them under `%LOCALAPPDATA%\LEKMOD-Setup\downloads`.
+- **Standard UI / EUI handling** — detects `Assets\DLC\UI_bc1` (or `UI_bc1_xits`) and runs the mod's `ui_check.bat` (or applies the equivalent native configuration if overridden).
+- **Timestamped backups & clean uninstall** — before overwriting or removing any hand-installed `LEKMOD*` or `Lekmap *` folder, moves it to `%LOCALAPPDATA%\LEKMOD-Setup\backups\<YYYYMMDD-HHMMSS>\` and records it in `state.json`. Clicking **Uninstall & Restore Backups** removes installer-managed folders and restores backups.
 
-The installer is built with [Inno Setup](https://jrsoftware.org/isinfo.php). Choosing one mod version from a list, ticking any number of map packs, downloading at install time, and backing up/restoring folders with a script are all straightforward in Inno Setup. An MSI would need custom actions and authored components for each version and map, and switching versions cleanly is harder to express. The result is still a single double-click `.exe`.
+---
 
 ### Using it
 
-1. Download `LekmodCivSetup-<version>.exe` from the repository's [Releases](../../releases) (published for `v*` tags) or from the **LekmodCivSetup** artifact of the *Build Windows installer* workflow run.
-2. Close Civilization V, then run the installer (it asks for administrator rights because the game lives under Program Files).
-3. Confirm the Civilization V folder.
-4. **Choose the LEKMOD version** – or *Don't install / change LEKMOD* to only change maps.
-5. **Choose Lekmap packs** – tick any, or tick *Remove Lekmap packs installed by this installer*. Leave everything unticked to leave maps unchanged.
-6. **Download source** – leave blank to download, or point at zips you already downloaded.
-7. Finish. Check the multiplayer lobby shows LEKMOD.
+1. Download `lekmod-setup.exe` from [Releases](../../releases) (published on `v*` tags) or from the `lekmod-setup-windows-x64` artifact on GitHub Actions.
+2. Close Civilization V and double-click `lekmod-setup.exe`.
+3. Confirm the detected Civilization V folder (or click **Browse...**).
+4. Pick a **LEKMOD version** (default: `v35.4`) and tick any **Lekmap** packs (default: `v6.3`).
+5. Leave UI setup on **Auto-detect** (or pick Standard UI / EUI explicitly) and click **Install / Switch**.
 
-**Switching versions:** run the installer again and pick the other version. The previous LEKMOD folder is removed first, so only one LEKMOD is ever left in `Assets\DLC`. A LEKMOD folder that was installed by hand (e.g. `LEKMODv34_15`) or by the official LEKMOD installer is moved to a backup in `%ProgramData%\LekmodCivSetup\backups` instead of being deleted.
+To switch versions later, run `lekmod-setup.exe` again and select another version. To remove LEKMOD/Lekmap and restore any previous manual installs, click **Uninstall & Restore Backups**.
 
-**Uninstalling:** use *Settings → Apps → LEKMOD Installer* (or `unins000.exe` in the Civilization V folder). It removes the LEKMOD and Lekmap folders this installer added and puts back anything it backed up.
+#### CLI / silent usage
 
-Log file: `%ProgramData%\LekmodCivSetup\install.log`.
-
-**Silent install** (for example for a whole group of PCs):
+Passing flags runs `lekmod-setup.exe` without opening the GUI:
 
 ```bat
-LekmodCivSetup-1.0.0.exe /VERYSILENT /SUPPRESSMSGBOXES /DIR="D:\SteamLibrary\steamapps\common\Sid Meier's Civilization V" /lekmod=v35.4 /lekmap=v6.3
+lekmod-setup.exe --install --lekmod v35.4 --lekmap v6.3
+lekmod-setup.exe --install --civ5 "D:\SteamLibrary\steamapps\common\Sid Meier's Civilization V" --lekmod v34.15 --lekmap v6.2,v6.3 --ui auto
+lekmod-setup.exe --uninstall
+lekmod-setup.exe --list
+lekmod-setup.exe --detect
 ```
 
-| Switch | Meaning |
-|---|---|
-| `/lekmod=<id>` | LEKMOD version id from `versions.json` (e.g. `v34.15`), or `none` to leave LEKMOD unchanged |
-| `/lekmap=<id>[,<id>...]` | Lekmap ids to install (e.g. `v6.3,v6.2`), or `none` to remove packs this installer added |
-| `/locallekmod=<path>` | Use a LEKMOD zip you already have instead of downloading |
-| `/locallekmap=<path>` | Use a Lekmap zip you already have (only when exactly one Lekmap is selected) |
+Run `lekmod-setup.exe --help` for all flags (including `--local-lekmod`, `--local-lekmap`, `--manifest`, and `--data-dir`).
 
-The exit code is `10` if downloading or installing failed.
+---
 
-The PowerShell engine can also be run directly:
+### Adding a LEKMOD version or map pack
 
-```powershell
-powershell -ExecutionPolicy Bypass -File installer\lekmod-setup.ps1 -Action Install -LekmodVersion v35.4 -LekmapVersions v6.3 `
-  -LocalLekmodZip C:\Downloads\lekmod.zip -LocalLekmapZips "v6.3=C:\Downloads\lekmap.zip"
-```
+Versions live in `versions.json` at the repository root. It is embedded into `lekmod-setup.exe` at build time, and can also be overridden at runtime by placing a `versions.json` file next to `lekmod-setup.exe` (or passing `--manifest <path>`).
 
-For several local Lekmap zips use `"v6.3=C:\a.zip;v6.2=C:\b.zip"`. `-Action Uninstall` reverts everything; `-Action Detect` prints the detected Civilization V folder.
-
-### Adding a new LEKMOD version or Lekmap
-
-Edit `installer/versions.json` and add an entry at the top of `lekmod` or `lekmap`:
+Add one entry to the `"lekmod"` or `"lekmap"` array:
 
 ```json
 {
@@ -170,41 +159,44 @@ Edit `installer/versions.json` and add an entry at the top of `lekmod` or `lekma
   "name": "LEKMOD v35.5",
   "folder": "LEKMOD_v35.5",
   "release_date": "2026-11-01",
-  "drive_id": "<Google Drive file id>",
+  "drive_id": "<google-drive-file-id>",
   "url": "",
-  "sha256": "<sha256 of the zip>",
+  "sha256": "<64-char-lowercase-sha256>",
   "default": true
 }
 ```
 
-- `id`: short id used on the command line and in the state file. Letters, digits, `.`, `_`, `-`.
-- `folder`: the folder name created in `Assets\DLC` (LEKMOD) or `Assets\Maps` (Lekmap).
-- `drive_id`: the id from a Google Drive link (`https://drive.google.com/file/d/<id>/view`). The official lists are at the `upstream_*_versions_url` links in the manifest.
-- `url`: optional direct `https://` download link, tried before `drive_id`.
-- `sha256`: optional. Get it with `Get-FileHash file.zip` (Windows) or `sha256sum file.zip`. If unknown, leave it empty or put `"PLACEHOLDER"`; the build warns and the download isn't checksum-verified.
-- `default`: `true` on the entry that should be pre-selected (at most one per list).
+- Set `"url"` for a direct HTTPS ZIP link, or `"drive_id"` for a Google Drive file ID (the official LEKMOD lists are at `EnormousApplePie/Lekmod/LekmodInstaller/github_setup/`).
+- Set `"default": true` on the version you want pre-selected (and `false` on the previous default).
+- Run `cargo test` to verify `versions.json` parses and passes validation.
 
-Then run `python installer/validate_manifest.py` to check the file and rebuild. No script changes are needed; the wizard pages are generated from the manifest.
+---
 
-If a version is only available as a manual download that can't be fetched automatically, leave `url` and `drive_id` empty; users can still install it by choosing the zip on the *Download source* page or with `/locallekmod=`.
+### Building from source
 
-### Building it
+#### Windows (native)
 
-On Windows with [Inno Setup 6](https://jrsoftware.org/isdl.php) (`choco install innosetup -y`) and Python 3:
+Requires [Rust](https://rustup.rs/) (stable).
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File installer\build.ps1 -Version 1.0.0
+.\build.ps1
 ```
 
-The installer is written to `dist\LekmodCivSetup-<Version>.exe`. `installer\smoke-test.ps1` then installs it silently into a fake Civilization V folder, switches versions and uninstalls, checking backups and cleanup.
+Output: `dist\lekmod-setup.exe`.
 
-GitHub Actions (`.github/workflows/build-installer.yml`) does the same on `windows-latest` for pushes to `main`, pull requests and `v*` tags, uploads the `.exe` as an artifact, and attaches it to the GitHub release for `v*` tags.
+#### Linux / macOS (cross-compile to Windows)
 
-| File | Purpose |
-|---|---|
-| `installer/lekmod-setup.iss` | Inno Setup script: wizard pages, Steam detection, calls the engine |
-| `installer/lekmod-setup.ps1` | Download, checksum, extract, back up, install, `ui_check.bat`, version switch, uninstall/restore |
-| `installer/versions.json` | Manifest of LEKMOD versions and Lekmap packs |
-| `installer/validate_manifest.py` | Validates the manifest and generates `versions.iss` for the wizard |
-| `installer/build.ps1` | Build script |
-| `installer/smoke-test.ps1` | End-to-end test used by CI |
+Requires Rust stable, the `x86_64-pc-windows-gnu` target, and `mingw-w64`:
+
+```bash
+rustup target add x86_64-pc-windows-gnu
+# Debian/Ubuntu: sudo apt-get install mingw-w64
+# macOS:         brew install mingw-w64
+./build.sh
+```
+
+Output: `dist/lekmod-setup.exe`.
+
+#### GitHub Actions
+
+`.github/workflows/release.yml` runs on `windows-latest`: it runs `cargo test`, builds `lekmod-setup.exe` with `cargo build --release`, uploads it as an artifact on every push/PR, and attaches it to a GitHub Release on `v*` tags.
